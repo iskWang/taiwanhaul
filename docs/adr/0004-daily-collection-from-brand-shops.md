@@ -1,8 +1,10 @@
 ---
-status: accepted
+status: superseded by ADR 0005
 ---
 
 # Daily Price collection from brand-run shops, approved by a person
+
+> Superseded on 2026-12-14 by [ADR 0005](0005-automated-refresh-for-curated-brand-offers.md), which drops Browser Run and the daily human-approval workflow in favor of automated daily refreshes for pre-curated allowlisted Offers. Brand-shop eligibility, terms review, `robots.txt`, and rate-limit rules below remain inherited by ADR 0005.
 
 TaiwanHaul collects Products and Prices once a day from brands' own official online shops with a bot named `TaiwanhaulDotComBot`, and a person approves every new Offer and every Price change before it changes what Visitors see. Platforms (Shopee, momo, PChome, Yahoo, Coupang) are no longer Merchants; they appear only as External Search Links. Decided by the operator on 2026-11-19. This supersedes the 2026-10-29 decision "Product data is hand-curated; automated collection from Platforms is prohibited by their terms" in `docs/architecture.md`. [ADR 0001](0001-search-reads-prebuilt-index.md) still holds: a Visitor's search never triggers collection.
 

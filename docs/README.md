@@ -8,7 +8,8 @@
 - `infrastructure.md` — Cloudflare resources, ownership, state, secrets, and migration plan; read before infrastructure work.
 - `adr/0001-search-reads-prebuilt-index.md` — accepted search/index architecture decision; read when changing search data flow.
 - `adr/0002-spa-without-ssr.md` — accepted SPA deployment decision; read when changing rendering or deployment.
-- `adr/0004-daily-collection-from-brand-shops.md` — accepted daily Price collection from brand-run shops with human approval; read when changing which shops are collected, the bot, approval, or Price display.
+- `adr/0004-daily-collection-from-brand-shops.md` — superseded by ADR 0005; retains shop-eligibility and terms-review rules referenced by ADR 0005.
+- `adr/0005-automated-refresh-for-curated-brand-offers.md` — accepted daily Price/availability refresh for pre-curated allowlisted brand-shop Offers without Browser Run or daily human approval.
 - `research/external-search-links.md` — 2026-10-28 platform-link findings; read when evaluating external search links.
 - `research/privacy-notice.md` — 2026-10-28 privacy research and draft notice; read for privacy planning, not as current policy.
 
