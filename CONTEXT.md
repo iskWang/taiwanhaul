@@ -45,7 +45,7 @@ TaiwanHaul's private, curated collection of Products and Offers. It is a data as
 _Avoid_: Catalog, database, dataset
 
 **Collector**:
-The daily job (`TaiwanhaulDotComBot`) that reads eligible brand shops and proposes new Offers and Price changes for a person to approve. Rules are in `docs/adr/0004-daily-collection-from-brand-shops.md`.
+The daily job (`TaiwanhaulDotComBot`) that refreshes Prices and availability for pre-curated Offers on eligible brand shops. Rules are in `docs/adr/0005-automated-refresh-for-curated-brand-offers.md`.
 _Avoid_: Scraper, spider, crawler job
 
 **Product Merge**:

@@ -1,6 +1,6 @@
 # TaiwanHaul
 
-A curated guide to Taiwanese products for Visitors in Southeast Asia. Products and prices currently come from merchant pages on e-commerce platforms. The plan is a daily bot (`TaiwanhaulDotComBot`) that reads eligible brands' own official shops, with a person approving every new product and price change; it is not running yet. See [ADR 0004](docs/adr/0004-daily-collection-from-brand-shops.md).
+A curated guide to Taiwanese products for Visitors in Southeast Asia. Products and prices currently come from merchant pages on e-commerce platforms. The target design curates brand-shop Products via mTLS Admin SQL migrations and refreshes their Prices daily with `TaiwanhaulDotComBot` (plain `fetch`, no daily human approval); it is not running yet. See [ADR 0005](docs/adr/0005-automated-refresh-for-curated-brand-offers.md).
 
 ## Architecture
 
@@ -18,8 +18,8 @@ graph TD
 
 ```mermaid
 flowchart LR
-  Bot["TaiwanhaulDotComBot · daily"] -->|"proposals"| Operator["Operator approval"]
-  Operator -->|"approved Offers and Prices"| Index["Private Product Index"]
+  Admin["mTLS Admin CLI"] -->|"curated allowlist migrations"| Index["Private Product Index"]
+  Bot["TaiwanhaulDotComBot · daily"] -->|"refreshed Prices & availability"| Index
   Visitor -->|"query, locale, market"| Browser["React SPA"]
   Browser -->|"/api/search"| SearchAPI["Go Search API"]
   SearchAPI -->|"matching Products and Offers"| Browser

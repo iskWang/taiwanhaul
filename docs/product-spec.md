@@ -37,7 +37,7 @@ This is the target journey. Current implementation gaps are listed in Functional
 
 Status describes the verified repository implementation, not the target behavior.
 
-**Interim copy describes current state.** The footer disclaimer, the Terms page and the Privacy Notice describe what the site does today, not the target in rules 14, 19 and 22: Product and price data currently comes from merchant pages on e-commerce platforms, and the Collector of [ADR 0004](adr/0004-daily-collection-from-brand-shops.md) is not running. Switch that copy to the rule 22 wording when the first approved Collector run publishes Offers.
+**Interim copy describes current state.** The footer disclaimer, the Terms page and the Privacy Notice describe what the site does today, not the target in rules 14, 19 and 22: Product and price data currently comes from merchant pages on e-commerce platforms, and the Collector of [ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md) is not running. Switch that copy to the rule 22 wording when the first curated brand-shop Offers go live.
 
 | ID | MVP P0 requirement | Status | Requirement |
 |---|---|---|---|
@@ -74,14 +74,14 @@ A privacy notice is published at `/privacy` in every supported Locale (last upda
 11. Identify the source of Product information and buying links.
 12. Keep the complete Product Index private; do not publish it as a full public data set.
 13. Contact is retained as the entry point for a Delivery Inquiry. It is handled by a person and does not create an order or provide a full proxy-purchase flow. Topics are `delivery` (default), `product_suggestion`, `partnership`, `other` (agent-chosen under operator delegation; revisable).
-14. Only a brand's own official online shop is an in-scope Merchant. Platforms and their sellers are not Merchants; they appear only through External Search Links (rule 8). A shop that ships only within Taiwan is in scope, and its Offers state the shipping scope. Which shops the Collector may read is decided by [ADR 0004](adr/0004-daily-collection-from-brand-shops.md). This is the target; until the Collector runs, the Product Index still holds Offers taken from Platform merchant pages (see the interim copy note above).
+14. Only a brand's own official online shop is an in-scope Merchant. Platforms and their sellers are not Merchants; they appear only through External Search Links (rule 8). A shop that ships only within Taiwan is in scope, and its Offers state the shipping scope. Which shops the Collector may read is decided by [ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md) (inheriting eligibility and terms rules from [ADR 0004](adr/0004-daily-collection-from-brand-shops.md)). This is the target; until the Collector runs, the Product Index still holds Offers taken from Platform merchant pages (see the interim copy note above).
 15. Record Unmet Demand only for zero-result Queries, with raw Query, Locale, Market, and timestamp; do not record IP addresses or identifying data. Scrub email addresses and phone numbers before storage and keep raw Queries only for a fixed retention period. This is the sole exception to the rule against sending raw search text to analytics.
 16. The homepage's existing “Cheaper in Taiwan” section keeps its Products but drops all Prices and savings percentages, and merges into Discovery Content. Price comparison stays deferred.
 17. “Taiwan must-buy”, “Recommended by Taiwanese” and the former “Cheaper in Taiwan” Products merge into one Discovery Content section (P1, not an MVP launch condition). It carries a visible “for reference only” disclaimer.
 18. Publish a privacy notice, in every supported Locale, before launch and before Unmet Demand recording starts. It covers Contact, Turnstile, Workers logs, Unmet Demand and stored preferences.
-19. Offers come from the Collector's daily run over eligible brand shops ([ADR 0004](adr/0004-daily-collection-from-brand-shops.md)). A person approves every new Offer after opening its page in a browser once to confirm brand, name, Variant and that it is for sale, and approves every Price change. Approval uses one-time links behind Cloudflare Access.
-20. Hide an Offer at once when the Collector finds its page missing or sold out, or cannot read its Price. It reappears only after a person approves it. Never add an Offer for a different Variant than the Product it is attached to.
-21. An Offer may be stored without a Price; then amount and checked_on are null. checked_on is the Asia/Taipei date on which the Collector last read an approved amount for that exact Variant. When the Collector reads the same amount, it moves checked_on to that date without approval. When it reads a different amount, the Offer keeps its previous Price and checked_on until a person approves the new amount; rule 10 still hides a Price older than 30 days.
+19. Products, Variants, and allowlisted brand-shop Offers are curated by an operator via versioned Admin SQL migrations; the Collector refreshes Prices and availability daily for those allowlisted Offers ([ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md)). The Collector never publishes uncurated Products or Variants.
+20. Hide an Offer at once when the Collector confirms its page is missing (HTTP 404) or sold out. On a parse failure, unreadable Price, or unknown inventory, do not hide the Offer and do not refresh `checked_on`; let rule 10 hide stale Prices after 30 days. Never attach an Offer for a different Variant than its Product.
+21. An Offer may be stored without a Price; then `amount` and `checked_on` are null. `checked_on` is the Asia/Taipei date on which the Collector last read a valid Price for that exact allowlisted Variant while in stock. When the Collector reads a valid Price, it updates `amount` and moves `checked_on` to that date; rule 10 still hides any Price older than 30 days.
 22. Publish a Terms page and a footer disclaimer in every supported Locale. Once the Collector runs, the disclaimer says that Products and Prices are collected automatically from brands' official sites, may be wrong or out of date, should be checked on the brand's site, and that TaiwanHaul is not affiliated with these brands. The Terms page names the Collector, its user agent (`TaiwanhaulDotComBot/1.0`), and how a site opts out with `robots.txt`. Today both exist in all seven Locales with interim wording. The footer disclaimer says data comes from public pages on e-commerce platforms and brands' sites, may be wrong or out of date, and that TaiwanHaul is not affiliated with these brands or platforms; it does not mention collection. The Terms page says data comes from merchant pages on e-commerce platforms, that daily collection from brands' official sites is planned but not running, and that TaiwanHaul is not affiliated with these brands or platforms.
 23. The web Worker refreshes ExchangeRate-API open-access rates daily at 01:00 UTC and stores the validated snapshot in D1 (`fx_rates`). Search converts priced Offers from that snapshot without waiting for the provider or exposing the rate table. If the snapshot is missing, invalid, or was fetched more than 48 hours ago, show the TWD Price without a Local Estimate. Show the FX date with each estimate, and link `Rates By Exchange Rate API` in the footer and on the Terms page.
 
@@ -164,17 +164,16 @@ When the Visitor copies or edits the suggested term
 Then the Visitor can copy the corrected term
 And, if any Platform qualifies, use it for that Platform's External Search Link
 
-### Scenario: Hide an Offer whose page is gone
-Given the Collector finds an Offer's page missing or sold out, or cannot read its Price
+### Scenario: Hide an Offer confirmed missing or sold out
+Given the Collector confirms an allowlisted Offer's page returns HTTP 404 or is sold out
 When the Offer would be displayed
 Then the Offer is hidden and no Outbound Link to it is shown
 
-### Scenario: A stale approval does not reveal a sold-out Offer
-Given the Collector proposed a new Price for an Offer
-And on a later run it found that Offer sold out
-When the operator follows the earlier proposal's Approve link
-Then the approval is refused as superseded
-And the Offer stays hidden
+### Scenario: Parse failure does not falsely hide an Offer or refresh its Price date
+Given the Collector encounters a parse error, unreadable Price, or unknown inventory on an allowlisted Offer
+When the run completes
+Then the Offer keeps its previous visibility, Price, and checked_on date
+And the 30-day Fresh Price rule hides the Price once it ages out
 
 ### Scenario: Search service error
 Given the search service fails or cannot return results
@@ -210,4 +209,5 @@ Establish a baseline only; no KPI targets are set.
 - [Architecture](architecture.md)
 - [ADR 0001: Search reads a pre-built index](adr/0001-search-reads-prebuilt-index.md)
 - [ADR 0002: SPA without SSR](adr/0002-spa-without-ssr.md)
-- [ADR 0004: Daily Price collection from brand-run shops](adr/0004-daily-collection-from-brand-shops.md)
+- [ADR 0004: Daily Price collection from brand-run shops (superseded)](adr/0004-daily-collection-from-brand-shops.md)
+- [ADR 0005: Automated daily Price refresh for curated brand-shop Offers](adr/0005-automated-refresh-for-curated-brand-offers.md)

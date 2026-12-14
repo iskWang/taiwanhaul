@@ -1,6 +1,6 @@
 # TaiwanHaul Architecture Notes
 
-Related documents: [Product Spec](product-spec.md), [Glossary](../CONTEXT.md), [ADR 0001 — Search Reads a Prebuilt Index](adr/0001-search-reads-prebuilt-index.md), [ADR 0002 — SPA Without SSR](adr/0002-spa-without-ssr.md), and [ADR 0004 — Daily Price Collection from Brand-Run Shops](adr/0004-daily-collection-from-brand-shops.md).
+Related documents: [Product Spec](product-spec.md), [Glossary](../CONTEXT.md), [ADR 0001 — Search Reads a Prebuilt Index](adr/0001-search-reads-prebuilt-index.md), [ADR 0002 — SPA Without SSR](adr/0002-spa-without-ssr.md), [ADR 0004 — Daily Price Collection from Brand-Run Shops (Superseded)](adr/0004-daily-collection-from-brand-shops.md), and [ADR 0005 — Automated Daily Price Refresh for Curated Brand-Shop Offers](adr/0005-automated-refresh-for-curated-brand-offers.md).
 
 ## Current Architecture
 
@@ -26,7 +26,7 @@ The web Worker's daily 01:00 UTC cron refreshes a single D1 `fx_rates` row from 
 
 ### Product Index writes
 
-The local Go admin CLI sends versioned SQL migrations to `apps/admin-api` over mTLS; the Admin Worker runs each new migration once against D1. There is no bulk seed route: approved Products and Offers will come from the Collector ([ADR 0004](adr/0004-daily-collection-from-brand-shops.md)). The Search UI calls `/api/search`; the Search API reads the index through the web Worker's `DB` binding.
+The local Go admin CLI sends versioned SQL migrations to `apps/admin-api` over mTLS; the Admin Worker runs each new migration once against D1. There is no bulk `/seed` route: curated brand Products, Variants, and initial Offers are inserted via versioned Admin SQL migrations, and the Collector refreshes their Prices and availability daily ([ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md)). The Search UI calls `/api/search`; the Search API reads the index through the web Worker's `DB` binding.
 
 ### Analytics and WebMCP
 
@@ -70,7 +70,7 @@ The Admin Worker provides the Product Index write path. The Search API is a Go/W
 
 ## Target Architecture
 
-Search should read a pre-built private Product Index through a Search API; it does not start live collection from external sites. A daily Collector (`taiwanhaul-crawler`, user agent `TaiwanhaulDotComBot`) reads eligible brand-run shops and proposes new Offers and Price changes; a person approves them before they reach the index ([ADR 0004](adr/0004-daily-collection-from-brand-shops.md)). Platforms are not collected. Cloudflare D1 is the index store. Unmet Demand may inform which shops and Products to add; its storage and prioritization details remain open.
+Search should read a pre-built private Product Index through a Search API; it does not start live collection from external sites. Curated Products, Variants, and initial Offers are inserted through the mTLS Admin CLI, and a daily Collector (`taiwanhaul-crawler`, user agent `TaiwanhaulDotComBot`, plain `fetch` only) refreshes Prices and availability for those allowlisted Offers on eligible brand-run shops ([ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md)). Platforms are not collected. Cloudflare D1 is the index store. Unmet Demand remains deferred.
 
 ```mermaid
 flowchart LR
@@ -79,14 +79,10 @@ flowchart LR
   API -->|read only, #15| Index[("Private Product Index<br/>Cloudflare D1")]
   Index --> API
   API --> SPA
-  Bot["Collector<br/>taiwanhaul-crawler, daily Cron"] -->|"≤5 page loads/shop/day"| Shops["Eligible brand shops"]
-  Bot -->|daily digest email| Operator["Operator"]
-  Operator -->|"one-time links, Cloudflare Access"| Bot
-  Bot -->|approved Offers and Prices| Index
-  CLI["Local Go admin CLI"] -->|mTLS migrate| Admin["Admin Worker<br/>apps/admin-api"]
-  Admin -->|write| Index
-  SPA -->|zero-result Query, Locale, Market, timestamp only| Demand["Unmet Demand storage: undecided"]
-  Demand -->|collection priority| Operator
+  CLI["Local Go admin CLI"] -->|mTLS versioned SQL migrations| Admin["Admin Worker<br/>apps/admin-api"]
+  Admin -->|curated allowlist| Index
+  Bot["Collector<br/>taiwanhaul-crawler, daily Cron"] -->|"plain fetch, ≤5 loads/shop/day"| Shops["Eligible brand shops"]
+  Bot -->|refreshed Prices & availability| Index
 ```
 
 The index contains approved Products and Offers, not a full public dataset. Search responses are limited to the results needed by the SPA; a private index does not prevent public API responses from being collected by others.
@@ -107,7 +103,8 @@ The index contains approved Products and Offers, not a full public dataset. Sear
 | Run a Search API on Cloudflare Workers. | Confirmed | Go/WASM bundled into the web Worker (`taiwanhaul`, `taiwanhaul-staging`); no separate Search Worker or service binding. Decided 2026-11-13 to reduce Workers and public URLs. |
 | Implement the Search API in Go (`syumai/workers-go`). | Confirmed | Go 1.27.3 with workers-go v0.36.0. |
 | Use Terraform for infrastructure. | Deferred | Revisit after the Go Search API experiment. |
-| Run collection as a Cloudflare Worker on a daily Cron Trigger (`taiwanhaul-crawler`). | Confirmed (2026-11-19) | Not on the operator's machine or in GitHub Actions. See [ADR 0004](adr/0004-daily-collection-from-brand-shops.md). |
+| ~~Run collection as a Cloudflare Worker on a daily Cron Trigger with human approval (`taiwanhaul-crawler`).~~ | Superseded (2026-12-14) | Replaced by automated daily refresh for pre-curated allowlisted Offers using plain `fetch` only (no Browser Run or Access approval page). See [ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md). |
+| Run daily Collector (`taiwanhaul-crawler`) over pre-curated allowlisted brand Offers via plain `fetch`. | Confirmed (2026-12-14) | Products/Variants curated via mTLS Admin SQL migrations; parse errors never mark sold-out or refresh `checked_on`. See [ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md). |
 | Use zero-result Unmet Demand to inform Product Index update priority. | Proposed | Storage location and operational policy are open. |
 
 The related Product Spec is the source for product behavior and scope; the ADRs capture the accepted architecture decisions. Proposed items are not commitments to implement them as written.
@@ -146,7 +143,7 @@ The Go Search API lives in [`apps/search-api/`](../apps/search-api/). Its OpenAP
 
 ### Adapter Authoring — Exploratory
 
-Shop readers live in the Collector. The first reader handles Shopline list pages (糖村, 維格餅家); JavaScript-rendered shops use Cloudflare Browser Run. Do not add a Platform reader.
+Shop readers live in the Collector (`apps/crawler`). The first reader handles Shopline product/list pages (糖村, 維格餅家) using plain `fetch` only; shops requiring JavaScript rendering are out of scope ([ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md)). Do not add a Platform reader.
 
 ## Future work
 
