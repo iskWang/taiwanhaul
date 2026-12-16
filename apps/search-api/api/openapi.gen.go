@@ -63,9 +63,9 @@ type Error struct {
 type Merchant struct {
 	Id string `json:"id"`
 
-	// Name Merchant that sells the Offer; may be the Platform itself.
-	Name     string   `json:"name"`
-	Platform Platform `json:"platform"`
+	// Name Merchant that sells the Offer.
+	Name     string    `json:"name"`
+	Platform *Platform `json:"platform,omitempty"`
 }
 
 // Offer defines model for Offer.
