@@ -89,11 +89,12 @@ jobs:
         run: |
           ENV_FLAG=""
           if [ "$TARGET_ENV" = "staging" ]; then ENV_FLAG="--env staging"; fi
-          # Verify active Cloudflare deployment matches the requested legacy version_id (SHA is not exposed by pre-#70 Workers).
+          # Verify ONLY the latest active Cloudflare deployment block matches (100%) version_id (SHA is not exposed by pre-#70 Workers).
           OUT=$(bunx wrangler deployments list $ENV_FLAG)
-          echo "$OUT" | tail -n 20
-          echo "$OUT" | tail -n 12 | grep -Fq "(100%) $WANT_VERSION_ID" || {
-            echo "FAIL: latest deployment does not show (100%) $WANT_VERSION_ID" >&2
+          LATEST=$(printf '%s\n' "$OUT" | awk '/^Created:/{block=$0; next} {block=block "\n" $0} END{print block}')
+          printf '%s\n' "$LATEST"
+          printf '%s\n' "$LATEST" | grep -Fq "(100%) $WANT_VERSION_ID" || {
+            echo "FAIL: latest deployment block does not show (100%) $WANT_VERSION_ID" >&2
             exit 1
           }
       - env:
