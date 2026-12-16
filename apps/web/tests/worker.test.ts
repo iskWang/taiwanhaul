@@ -352,8 +352,8 @@ function fxDatabase(migrated = true) {
       bind: (...args) => ({ run: async () => stmt.run(...args) }),
     };
   } } };
-  const seed = (hoursAgo: number, json = storedRates) => sqlite.query('INSERT INTO fx_rates (id, fx_date, rates_json, updated_at, fetched_at) VALUES (1, ?, ?, ?, ?)').run(
-    fxDate, json, 1_795_651_201, Math.floor(Date.now() / 1000) - hoursAgo * 3600);
+  const seed = (hoursAgo: number, json = storedRates, date = fxDate) => sqlite.query('INSERT INTO fx_rates (id, fx_date, rates_json, updated_at, fetched_at) VALUES (1, ?, ?, ?, ?)').run(
+    date, json, 1_795_651_201, Math.floor(Date.now() / 1000) - hoursAgo * 3600);
   return { env, sqlite, seed, prepares: () => prepares };
 }
 
@@ -540,6 +540,49 @@ test('GET /api/health returns 200 degraded when D1 is up but FX is missing, stal
       db.sqlite.close();
     }
   }
+});
+
+test('GET /api/health and /api/search handle malformed ISO-shaped fx_date without throwing', async () => {
+  const db = fxDatabase();
+  db.seed(1, storedRates, '2026-99-99');
+  try {
+    const health = await route(req('/api/health', { method: 'GET' }), { ...db.env, GIT_SHA: TEST_SHA });
+    assert.equal(health.status, 200);
+    const healthBody = await health.json() as HealthResponse;
+    assert.equal(healthBody.status, 'degraded');
+    assert.deepEqual(healthBody.checks, { d1: 'ok', fx: 'invalid' });
+
+    const body = searchBody('SG');
+    const search = await searchRoute(body, db.env, fxFetch(upstreamFx));
+    assert.equal(search.status, 200);
+    assert.equal(await search.text(), JSON.stringify(body, null, 2));
+  } finally {
+    db.sqlite.close();
+  }
+});
+
+test('GET /api/health returns 503 unhealthy when fx_rates query hits operational D1 error after SELECT 1', async () => {
+  const opErrorDb: HealthEnv = {
+    GIT_SHA: TEST_SHA,
+    DB: {
+      prepare: (sql) => ({
+        first: async <T = unknown>() => {
+          if (sql.includes('fx_rates')) throw new Error('D1_TIMEOUT: database busy');
+          return { 1: 1 } as T;
+        },
+        bind: () => ({ run: async () => {} }),
+      }),
+    },
+  };
+  const res = await route(req('/api/health', { method: 'GET' }), opErrorDb);
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), {
+    status: 'unhealthy',
+    sha: TEST_SHA,
+    checks: { d1: 'error', fx: 'unknown' },
+    fxDate: null,
+    fxAgeSeconds: null,
+  });
 });
 
 test('GET /api/health returns 503 unhealthy on D1 failure and 405 for non-GET', async () => {

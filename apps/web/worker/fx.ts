@@ -20,7 +20,8 @@ export type FxFreshness =
   | { status: 'ok'; fx: Fx; fxDate: string; ageSeconds: number }
   | { status: 'stale'; fxDate: string | null; ageSeconds: number }
   | { status: 'missing'; fxDate: null; ageSeconds: null }
-  | { status: 'invalid'; fxDate: null; ageSeconds: null };
+  | { status: 'invalid'; fxDate: null; ageSeconds: null }
+  | { status: 'd1_error'; fxDate: null; ageSeconds: null };
 export type BackgroundContext = { waitUntil(work: Promise<void>): void };
 
 function positiveRate(rate: unknown): rate is number {
@@ -65,7 +66,14 @@ export function scheduled(_controller: unknown, env: FxEnv, ctx: BackgroundConte
 }
 
 function isValidIsoDate(value: unknown): value is string {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(value).toISOString().slice(0, 10) === value;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
+
+function isMissingFxTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table:\s*fx_rates/i.test(message);
 }
 
 /** Validate the single D1 fx_rates row without calling upstream. */
@@ -73,8 +81,11 @@ export async function checkFxFreshness(env: FxEnv, nowSec = Math.floor(Date.now(
   let row: FxRow | null;
   try {
     row = await env.DB.prepare('SELECT fx_date, rates_json, fetched_at FROM fx_rates WHERE id = 1').first();
-  } catch {
-    return { status: 'missing', fxDate: null, ageSeconds: null };
+  } catch (err) {
+    if (isMissingFxTableError(err)) {
+      return { status: 'missing', fxDate: null, ageSeconds: null };
+    }
+    return { status: 'd1_error', fxDate: null, ageSeconds: null };
   }
   if (!row) return { status: 'missing', fxDate: null, ageSeconds: null };
   if (!Number.isSafeInteger(row.fetched_at)) return { status: 'invalid', fxDate: null, ageSeconds: null };

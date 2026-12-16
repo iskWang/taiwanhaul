@@ -15,6 +15,10 @@ on:
         description: Worker version ID (empty = the version deployed before the current one)
         type: string
         required: false
+      expected_sha:
+        description: Full 40-char git commit SHA expected after rollback (verified via /api/health)
+        type: string
+        required: true
       reason:
         description: Why
         type: string
@@ -35,10 +39,14 @@ jobs:
       - name: Validate inputs
         env:
           VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
           REASON: ${{ inputs.reason }}
         run: |
           if [ -n "$VERSION_ID" ] && ! [[ "$VERSION_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             echo "version_id must be a Worker version UUID"; exit 1
+          fi
+          if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "expected_sha must be a 40-character lowercase hex git SHA"; exit 1
           fi
           if ! [[ "$REASON" =~ ^[A-Za-z0-9\ ._:#-]{1,100}$ ]]; then
             echo "reason: 1-100 chars of letters, digits, spaces, . _ : # -"; exit 1
@@ -57,4 +65,5 @@ jobs:
           workingDirectory: apps/web
       - env:
           SMOKE_REQUIRE_NONEMPTY: "0"
-        run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }} "$EXPECTED_SHA"

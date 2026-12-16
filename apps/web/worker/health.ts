@@ -43,6 +43,19 @@ export async function handleHealth(env: HealthEnv, nowSec = Math.floor(Date.now(
   }
 
   const fx = await checkFxFreshness(env, nowSec);
+  if (fx.status === 'd1_error') {
+    const body: HealthResponse = {
+      status: 'unhealthy',
+      sha,
+      checks: { d1: 'error', fx: 'unknown' },
+      fxDate: null,
+      fxAgeSeconds: null,
+    };
+    return new Response(JSON.stringify(body), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
+  }
   const body: HealthResponse = {
     status: fx.status === 'ok' ? 'ok' : 'degraded',
     sha,

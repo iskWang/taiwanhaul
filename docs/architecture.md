@@ -34,40 +34,72 @@ The web Worker's daily 01:00 UTC cron refreshes a single D1 `fx_rates` row from 
 - **Degraded (`200`, `status: "degraded"`):** D1 responds, but the FX snapshot is missing, invalid, or >48 hours old. Search still serves TWD Prices without Local Estimates ([Product Spec rule 23](product-spec.md)).
 - **Unhealthy (`503`, `status: "unhealthy"`):** D1 fails (`checks.d1: "error"`).
 
-`scripts/smoke.sh <base-url> [expected-sha]` checks `/api/health` on every deploy and rollback. Deploys in `.github/workflows/test.yml` pass `"$GITHUB_SHA"` so SHA mismatch or D1 failure fails the check, while degraded FX passes.
+`scripts/smoke.sh <base-url> [expected-sha]` checks `/api/health` on every deploy and rollback. Deploys in `.github/workflows/test.yml` pass `"$GITHUB_SHA"`, and `.github/workflows/rollback.yml` requires `expected_sha` (40-char hex) and passes it to `smoke.sh`, so SHA mismatch or D1 failure fails the check, while degraded FX passes.
 
 ### Go/WASM latency benchmark
 
-In the generated `syumai/workers-go` wrapper (`apps/search-api/build/worker.mjs:18-43`), module loading (`mod = await loadModule()`) runs once per Worker isolate on cold start, whereas `new Go()`, `new WebAssembly.Instance(mod, ...)`, `go.run(instance, ctx)`, and `await readyPromise` run on **every** `/api/search` request even when the isolate is warm.
+In the generated `syumai/workers-go` wrapper (`apps/search-api/build/worker.mjs:18-43`), module loading (`mod = await loadModule()`) runs once per Worker isolate on its first `/api/search` call, whereas `new Go()`, `new WebAssembly.Instance(mod, ...)`, `go.run(instance, ctx)`, and `await readyPromise` run on **every** `/api/search` request even when the isolate is warm.
+
+> **Status:** Only local `workerd` baseline numbers have been measured so far. **Production p50/p95 numbers are pending post-deploy verification** after `#70` is deployed to production.
 
 #### Local `workerd` baseline (2026-12-16)
 
-Measured locally on macOS arm64 against the built Worker (`apps/web/dist/taiwanhaul/wrangler.json`, `app.wasm` 9.8 MB) running in `wrangler dev` (`workerd`) with fixture D1 data (`0001_product_index.sql`, `0002_fx_rates.sql`, `fixture.sql`). Note: `workerd` quantizes `performance.now()` to 1 ms, so `Server-Timing` values are whole milliseconds.
+Measured locally on macOS arm64 against the built Worker (`apps/web/dist/taiwanhaul/wrangler.json`, `app.wasm` 9.8 MB) running in `wrangler dev` (`workerd`) with fixture D1 data (`0001_product_index.sql`, `0002_fx_rates.sql`, `fixture.sql`). Note: `workerd` quantizes `performance.now()` to 1 ms, so `Server-Timing` values are whole milliseconds. Percentiles below use the nearest-rank method (`sorted[Math.ceil(p * n) - 1]`).
 
-| Measurement | Samples | p50 (ms) | p95 (ms) | What it includes |
+| Measurement | Samples | p50 (ms) | p95 (ms) | What it actually includes |
 |---|---:|---:|---:|---|
-| Cold `GET /api/health` RTT | 5 | 127.6 | 132.8 | Fresh `workerd` isolate boot + JS bundle + D1 `SELECT 1` (no WASM) |
-| Cold `GET /api/search` RTT | 10 | 202.9 | 247.1 | Fresh isolate boot + first `loadModule()` + WASM init + D1 search |
-| Cold `GET /api/search` `Server-Timing: search` | 10 | 76.0 | 99.0 | First `loadModule()` + first `WebAssembly.Instance` + `go.run` + D1 search |
-| Warm `GET /api/search` `Server-Timing: search` | 30 | 8.0 | 12.0 | Per-request `WebAssembly.Instance` + `go.run` + D1 search (`mod` cached) |
-| Warm `GET /api/search` RTT | 30 | 10.6 | 14.4 | Full HTTP round-trip on warm isolate |
-| Warm `GET /api/health` RTT | 30 | 1.7 | 2.2 | Pure TS + local D1 baseline on same warm isolate (no WASM) |
+| Cold-process `GET /api/health` RTT | 5 | 127.6 | 132.8 | Fresh local `wrangler dev` (`workerd`) isolate boot + HTTP loopback + D1 `SELECT 1` + `fx_rates` check (no WASM) |
+| Cold-process `GET /api/search` RTT | 10 | 202.9 | 247.1 | Fresh local `workerd` isolate boot + HTTP loopback + first `loadModule()` + WASM init + D1 search |
+| First-search `Server-Timing: search` | 10 | 76.0 | 99.0 | In-handler timer only (starts after isolate boot): first `loadModule()` + first `WebAssembly.Instance` + `go.run` + D1 search |
+| Warm `GET /api/search` `Server-Timing: search` | 30 | 8.0 | 12.0 | In-handler timer on warm isolate: per-request `WebAssembly.Instance` + `go.run` + D1 search (`mod` cached) |
+| Warm `GET /api/search` RTT | 30 | 10.6 | 14.4 | Full local HTTP round-trip on warm isolate (WASM re-init + D1 search + FX check) |
+| Warm `GET /api/health` RTT | 30 | 1.7 | 2.2 | Full local HTTP round-trip on warm isolate (pure TS + `SELECT 1` + `fx_rates`, no WASM; different D1 workload than search) |
 
-Locally, Worker isolate cold start is ~128 ms (p50), first WASM module load + init adds ~76 ms (p50), and per-request WASM re-instantiation adds ~6–9 ms (p50) / ~10–12 ms (p95) over the pure TS + D1 baseline on every warm request.
+**Scope note on separation:** `router.ts` starts its `search` timer inside the fetch handler (after Worker isolate startup), so `Server-Timing: search` (and `coldStart: true` in `api_search` logs) captures first-request `loadModule()` + WASM init + D1 search rather than isolate startup itself. Likewise, `Warm /api/search` and `Warm /api/health` run different D1 queries, so their difference is an upper bound on per-request WASM instantiation + Go search execution, not isolated WASM instantiation alone.
 
 #### Reproducing locally
 
-1. Build the Go/WASM module and web Worker: `bun run build`.
-2. Seed a fresh local D1 directory with `0001_product_index.sql`, `0002_fx_rates.sql`, and `testdata/fixture.sql` via `wrangler d1 execute DB --local --persist-to <dir> -c apps/web/dist/taiwanhaul/wrangler.json --file ...`.
-3. **Cold start:** start a fresh `wrangler dev -c apps/web/dist/taiwanhaul/wrangler.json --persist-to <dir>` process per iteration (e.g. 10 runs), send one `GET /api/search?q=pineapple&locale=en&market=SG`, record wall-clock RTT and the `Server-Timing: search;dur=…` value, then stop the process. Repeat for `GET /api/health` to isolate JS-only cold start.
-4. **Warm per-request WASM init:** against one running `wrangler dev` process after the first request, send 30 sequential `GET /api/search?q=pineapple&locale=en&market=SG` requests and 30 `GET /api/health` requests, recording RTT and `Server-Timing`.
+```sh
+# 1. Build Go/WASM and web Worker
+bun run build
 
-#### Post-deploy production / staging measurement
+# 2. Seed a fresh local D1 state directory
+PERSIST_DIR=$(mktemp -d)
+for f in apps/search-api/migrations/0001_product_index.sql \
+         apps/search-api/migrations/0002_fx_rates.sql \
+         apps/search-api/testdata/fixture.sql; do
+  bunx wrangler d1 execute DB --local --persist-to "$PERSIST_DIR" \
+    -c apps/web/dist/taiwanhaul/wrangler.json --file "$f"
+done
 
-Production edge cold-start and D1 network latency differ from local `workerd` and must be measured after deployment:
+# 3. Warm measurements (30 sequential requests after 1 warmup request)
+#    Start `bunx wrangler dev -c apps/web/dist/taiwanhaul/wrangler.json --persist-to "$PERSIST_DIR" --port 8787`
+#    in another terminal, wait until ready, then run:
+curl -sS -o /dev/null 'http://127.0.0.1:8787/api/search?q=pineapple&locale=en&market=SG'
+for i in $(seq 1 30); do
+  curl -sS -D - -o /dev/null -w 'rtt_ms=%{time_total}\n' \
+    'http://127.0.0.1:8787/api/search?q=pineapple&locale=en&market=SG' \
+    | grep -iE '^(server-timing:|rtt_ms=)'
+done
+# Cold-process measurement: restart `wrangler dev` before each single request (10 runs for /api/search, 5 for /api/health).
+# Compute nearest-rank p50/p95 in Bun/Node:
+#   const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.ceil(p * xs.length) - 1];
+```
 
-1. **Warm per-request latency:** run 30 sequential `curl` requests against `https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG` (discarding the first request) and record `Server-Timing` (`search`, `fx`, `total`) alongside `curl -w '%{time_starttransfer} %{time_total}\n'`.
-2. **Cold start vs warm separation:** in Cloudflare Workers Observability Logs, filter `event == "api_search"` and group `searchMs` / `totalMs` percentiles (p50/p95) by `coldStart == true` (isolate cold start + first `loadModule()`) vs `coldStart == false` (warm per-request `WebAssembly.Instance` + `go.run` + D1).
+#### Post-deploy production / staging measurement (pending deploy)
+
+Production edge cold-start and D1 network latency differ from local `workerd` and must be recorded here once deployed:
+
+1. **Warm per-request latency (30 samples, discard 1st):**
+   ```sh
+   curl -sS -o /dev/null 'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG'
+   for i in $(seq 1 30); do
+     curl -sS -D - -o /dev/null -w 'ttfb=%{time_starttransfer} total=%{time_total}\n' \
+       'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG' \
+       | grep -iE '^(server-timing:|ttfb=)'
+   done
+   ```
+2. **First-search vs warm isolate separation:** in Cloudflare Workers Observability Logs, filter `event == "api_search"` and compare `searchMs` / `totalMs` percentiles (nearest-rank p50/p95) for `coldStart == true` (first `/api/search` in isolate: includes `loadModule()`) vs `coldStart == false` (warm isolate: per-request `WebAssembly.Instance` + `go.run` + D1). Note that true Worker isolate cold-start time prior to handler entry must be read from Cloudflare platform/edge RTT metrics rather than in-handler `searchMs`.
 
 ### Product Index writes
 
