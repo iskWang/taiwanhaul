@@ -65,7 +65,9 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy --env staging
           workingDirectory: apps/web
-      - run: scripts/smoke.sh https://taiwanhaul-staging.iskwang.workers.dev
+      - env:
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY || '0' }}
+        run: scripts/smoke.sh https://taiwanhaul-staging.iskwang.workers.dev
 
   deploy-production:
     needs: test
@@ -90,4 +92,6 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
           workingDirectory: apps/web
-      - run: scripts/smoke.sh https://taiwanhaul.com
+      - env:
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY || '0' }}
+        run: scripts/smoke.sh https://taiwanhaul.com
