@@ -11,11 +11,13 @@ export type ShoplineListResult = {
   nextPageUrl: string | null;
 };
 
+export type ShoplineInventoryStatus = 'in_stock' | 'sold_out' | 'unknown';
+
 export type ShoplineVariant = {
   id: string;
   label: string;
   amount: number | null;
-  soldOut: boolean;
+  inventory: ShoplineInventoryStatus;
 };
 
 export type ShoplineProductResult = {
@@ -142,11 +144,53 @@ const decodeJsString = (value: string): string => {
   return result;
 };
 
-export function parseShoplineProduct(html: string, pageUrl: string): ShoplineProductResult | null {
+const extractBalancedJsonObject = (input: string, openBraceIndex: number): string | null => {
+  if (input[openBraceIndex] !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIndex; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return input.slice(openBraceIndex, i + 1);
+    }
+  }
+  return null;
+};
+
+const extractEmbeddedProductJson = (html: string): string | null => {
+  const encoded = html.match(/app\.value\(\s*(['"])product\1\s*,\s*JSON\.parse\(\s*'((?:\\[\s\S]|[^'\\])*)'\s*\)\s*\)/);
+  if (encoded) return decodeJsString(encoded[2]);
+
+  const literal = html.match(/app\.value\(\s*(['"])product\1\s*,\s*\{/);
+  if (literal && literal.index !== undefined) {
+    const braceStart = literal.index + literal[0].length - 1;
+    return extractBalancedJsonObject(html, braceStart);
+  }
+  return null;
+};
+
+export function parseShoplineProduct(html: string, _pageUrl: string): ShoplineProductResult | null {
   try {
-    const encoded = html.match(/app\.value\(\s*(['"])product\1\s*,\s*JSON\.parse\(\s*'((?:\\[\s\S]|[^'\\])*)'\s*\)\s*\)/);
-    if (!encoded) return null;
-    const parsed: unknown = JSON.parse(decodeJsString(encoded[2]));
+    if (typeof html !== 'string') return null;
+    const rawJson = extractEmbeddedProductJson(html);
+    if (!rawJson) return null;
+    const parsed: unknown = JSON.parse(rawJson);
     if (!isRecord(parsed)) return null;
     const p = parsed;
 
@@ -161,9 +205,15 @@ export function parseShoplineProduct(html: string, pageUrl: string): ShoplinePro
       const candidate: unknown = Number(sale) > 0 ? sale : Number(regular) > 0 ? regular : null;
       return typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate > 0 ? candidate : null;
     };
-    const soldOut = (quantity: unknown): boolean => {
-      const available = Number(quantity);
-      return !!p.sold_out || (!p.unlimited_quantity && !p.out_of_stock_orderable && (!Number.isFinite(available) || available <= 0));
+    // Distinguish confirmed sold-out from unknown/unparseable inventory so callers never hide
+    // an Offer or refresh checked_on on parse failure (let 30-day Fresh Price expire safely).
+    const parseInventory = (quantity: unknown): ShoplineInventoryStatus => {
+      if (p.sold_out === true) return 'sold_out';
+      if (p.unlimited_quantity === true || p.out_of_stock_orderable === true) return 'in_stock';
+      if (typeof quantity === 'number' && Number.isFinite(quantity)) {
+        return quantity > 0 ? 'in_stock' : 'sold_out';
+      }
+      return 'unknown';
     };
     const variations: unknown[] = Array.isArray(p.variations) ? p.variations : [];
     const variants: ShoplineVariant[] = variations.map((value) => {
@@ -171,13 +221,13 @@ export function parseShoplineProduct(html: string, pageUrl: string): ShoplinePro
       const translations = value.fields_translations;
       const labels = isRecord(translations) ? translations['zh-hant'] ?? [] : [];
       if (!Array.isArray(labels) || !labels.every((label: unknown) => typeof label === 'string')) throw new Error('Invalid variant label');
-      return { id: value.key, label: labels.join(' / '), amount: getAmount(value), soldOut: soldOut(value.quantity) };
+      return { id: value.key, label: labels.join(' / '), amount: getAmount(value), inventory: parseInventory(value.quantity) };
     });
     return {
       id: p._id,
       name: title.trim(),
       preorder: !!p.is_preorder,
-      variants: variants.length ? variants : [{ id: p._id, label: '', amount: getAmount(p), soldOut: soldOut(p.quantity) }],
+      variants: variants.length ? variants : [{ id: p._id, label: '', amount: getAmount(p), inventory: parseInventory(p.quantity) }],
     };
   } catch {
     return null;
