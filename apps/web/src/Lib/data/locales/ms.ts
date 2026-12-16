@@ -93,7 +93,7 @@ export default {
     maintainer: 'Avatar penyelenggara',
     privacy: 'Privasi',
     terms: 'Terma',
-    disclaimer: 'Maklumat produk dan harga diperoleh daripada halaman awam platform e-dagang dan jenama serta mungkin tidak tepat atau lapuk. Sila semak laman asal sebelum membeli. TaiwanHaul tidak mempunyai sebarang kaitan dengan jenama dan platform ini.',
+    disclaimer: 'Maklumat produk dan harga dikumpulkan secara automatik daripada laman rasmi jenama serta mungkin tidak tepat atau lapuk. Sila semak laman jenama sebelum membeli. TaiwanHaul tidak mempunyai sebarang kaitan dengan jenama-jenama ini.',
   },
   category: {
     food: 'Makanan',
