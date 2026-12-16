@@ -2,10 +2,11 @@
 import { EmailMessage } from 'cloudflare:email';
 import searchWorker from '../../search-api/build/worker.mjs'; // Go/WASM Search API, built by `bun run build`
 import { route } from './router.ts';
-import { scheduled, type BackgroundContext, type FxEnv } from './fx.ts';
+import { scheduled, type BackgroundContext } from './fx.ts';
+import type { HealthEnv } from './health.ts';
 import type { Env as ContactEnv } from './handle-contact.ts';
 
-type Env = ContactEnv & FxEnv & { ASSETS?: { fetch(request: Request): Promise<Response> } };
+type Env = ContactEnv & HealthEnv & { ASSETS?: { fetch(request: Request): Promise<Response> } };
 export default {
   scheduled,
   async fetch(request: Request, env: Env, ctx: BackgroundContext): Promise<Response> {

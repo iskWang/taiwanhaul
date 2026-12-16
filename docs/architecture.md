@@ -24,6 +24,51 @@ Search results are one card per Variant. A Price is shown only when its amount a
 
 The web Worker's daily 01:00 UTC cron refreshes a single D1 `fx_rates` row from ExchangeRate-API. Only a valid response replaces the previous snapshot. `/api/search` reads it only for priced Offers and adds `localEstimate` with the provider's FX date, never the table. Search never calls the provider. Unavailable, invalid or older-than-48-hour snapshots leave the search response unchanged. See [Product Spec rule 23](product-spec.md).
 
+`/api/search` attaches a `Server-Timing` header (`search;dur=…, fx;dur=…, total;dur=…`) and emits one allowlisted structured JSON log line (`event: "api_search"`) containing only coarse fields (`status`, `queryLength`, allowlisted `locale`/`market` or `"invalid"`, `resultCount`, `fxApplied`, `coldStart`, timings, and fixed `errorCode`) — never raw `Query` text, `searchTerms`, request URLs, or PII.
+
+### Release health check
+
+`GET /api/health` (`apps/web/worker/health.ts`) returns `Cache-Control: no-store` JSON reporting the build-time git SHA (`__GIT_SHA__`, injected by `apps/web/vite.config.ts` from `GITHUB_SHA` or `git rev-parse HEAD`), D1 connectivity (`SELECT 1`), and FX snapshot freshness (never the rate table):
+
+- **Healthy (`200`, `status: "ok"`):** D1 responds and the FX snapshot is valid and ≤48 hours old.
+- **Degraded (`200`, `status: "degraded"`):** D1 responds, but the FX snapshot is missing, invalid, or >48 hours old. Search still serves TWD Prices without Local Estimates ([Product Spec rule 23](product-spec.md)).
+- **Unhealthy (`503`, `status: "unhealthy"`):** D1 fails (`checks.d1: "error"`).
+
+`scripts/smoke.sh <base-url> [expected-sha]` checks `/api/health` on every deploy and rollback. Deploys in `.github/workflows/test.yml` pass `"$GITHUB_SHA"` so SHA mismatch or D1 failure fails the check, while degraded FX passes.
+
+### Go/WASM latency benchmark
+
+In the generated `syumai/workers-go` wrapper (`apps/search-api/build/worker.mjs:18-43`), module loading (`mod = await loadModule()`) runs once per Worker isolate on cold start, whereas `new Go()`, `new WebAssembly.Instance(mod, ...)`, `go.run(instance, ctx)`, and `await readyPromise` run on **every** `/api/search` request even when the isolate is warm.
+
+#### Local `workerd` baseline (2026-12-16)
+
+Measured locally on macOS arm64 against the built Worker (`apps/web/dist/taiwanhaul/wrangler.json`, `app.wasm` 9.8 MB) running in `wrangler dev` (`workerd`) with fixture D1 data (`0001_product_index.sql`, `0002_fx_rates.sql`, `fixture.sql`). Note: `workerd` quantizes `performance.now()` to 1 ms, so `Server-Timing` values are whole milliseconds.
+
+| Measurement | Samples | p50 (ms) | p95 (ms) | What it includes |
+|---|---:|---:|---:|---|
+| Cold `GET /api/health` RTT | 5 | 127.6 | 132.8 | Fresh `workerd` isolate boot + JS bundle + D1 `SELECT 1` (no WASM) |
+| Cold `GET /api/search` RTT | 10 | 202.9 | 247.1 | Fresh isolate boot + first `loadModule()` + WASM init + D1 search |
+| Cold `GET /api/search` `Server-Timing: search` | 10 | 76.0 | 99.0 | First `loadModule()` + first `WebAssembly.Instance` + `go.run` + D1 search |
+| Warm `GET /api/search` `Server-Timing: search` | 30 | 8.0 | 12.0 | Per-request `WebAssembly.Instance` + `go.run` + D1 search (`mod` cached) |
+| Warm `GET /api/search` RTT | 30 | 10.6 | 14.4 | Full HTTP round-trip on warm isolate |
+| Warm `GET /api/health` RTT | 30 | 1.7 | 2.2 | Pure TS + local D1 baseline on same warm isolate (no WASM) |
+
+Locally, Worker isolate cold start is ~128 ms (p50), first WASM module load + init adds ~76 ms (p50), and per-request WASM re-instantiation adds ~6–9 ms (p50) / ~10–12 ms (p95) over the pure TS + D1 baseline on every warm request.
+
+#### Reproducing locally
+
+1. Build the Go/WASM module and web Worker: `bun run build`.
+2. Seed a fresh local D1 directory with `0001_product_index.sql`, `0002_fx_rates.sql`, and `testdata/fixture.sql` via `wrangler d1 execute DB --local --persist-to <dir> -c apps/web/dist/taiwanhaul/wrangler.json --file ...`.
+3. **Cold start:** start a fresh `wrangler dev -c apps/web/dist/taiwanhaul/wrangler.json --persist-to <dir>` process per iteration (e.g. 10 runs), send one `GET /api/search?q=pineapple&locale=en&market=SG`, record wall-clock RTT and the `Server-Timing: search;dur=…` value, then stop the process. Repeat for `GET /api/health` to isolate JS-only cold start.
+4. **Warm per-request WASM init:** against one running `wrangler dev` process after the first request, send 30 sequential `GET /api/search?q=pineapple&locale=en&market=SG` requests and 30 `GET /api/health` requests, recording RTT and `Server-Timing`.
+
+#### Post-deploy production / staging measurement
+
+Production edge cold-start and D1 network latency differ from local `workerd` and must be measured after deployment:
+
+1. **Warm per-request latency:** run 30 sequential `curl` requests against `https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG` (discarding the first request) and record `Server-Timing` (`search`, `fx`, `total`) alongside `curl -w '%{time_starttransfer} %{time_total}\n'`.
+2. **Cold start vs warm separation:** in Cloudflare Workers Observability Logs, filter `event == "api_search"` and group `searchMs` / `totalMs` percentiles (p50/p95) by `coldStart == true` (isolate cold start + first `loadModule()`) vs `coldStart == false` (warm per-request `WebAssembly.Instance` + `go.run` + D1).
+
 ### Product Index writes
 
 The local Go admin CLI sends versioned SQL migrations to `apps/admin-api` over mTLS; the Admin Worker runs each new migration once against D1. There is no bulk `/seed` route: curated brand Products, Variants, and initial Offers are inserted via versioned Admin SQL migrations, and the Collector refreshes their Prices and availability daily ([ADR 0005](adr/0005-automated-refresh-for-curated-brand-offers.md)). The Search UI calls `/api/search`; the Search API reads the index through the web Worker's `DB` binding.
@@ -134,7 +179,7 @@ Use the capitalized terms in [CONTEXT.md](../CONTEXT.md): Product, Variant, Plat
 
 - Platforms' terms restrict automated access (momo and Coupang explicitly), so only eligible brand-run shops are collected. A shop can remove itself at any time through its terms or `robots.txt`.
 - A private database does not prevent collection of Product data returned by a public API.
-- Go on Cloudflare Workers has not been evaluated in production; the PoC's production cold start was not measured.
+- Go on Cloudflare Workers has a local `workerd` baseline (see [Go/WASM latency benchmark](#gowasm-latency-benchmark)), but production edge cold-start and D1 latency still need post-deploy measurement.
 - The Product Index cannot guarantee coverage of every Taiwanese e-commerce Product.
 
 ## Future Experiments
