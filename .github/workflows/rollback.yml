@@ -55,4 +55,6 @@ jobs:
             ${{ inputs.target == 'staging' && '--env staging' || '' }}
             --message "${{ inputs.reason }}" --yes
           workingDirectory: apps/web
-      - run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }}
+      - env:
+          SMOKE_REQUIRE_NONEMPTY: "0"
+        run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }}

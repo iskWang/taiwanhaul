@@ -4,6 +4,11 @@
 # Sends no mail: the contact check posts {} and expects a validation error.
 set -euo pipefail
 base=${1:?usage: smoke.sh <base-url>}
+require_nonempty=${SMOKE_REQUIRE_NONEMPTY:-0}
+if [[ $require_nonempty != 0 && $require_nonempty != 1 ]]; then
+  echo "usage: SMOKE_REQUIRE_NONEMPTY must be 0 or 1 (got: $require_nonempty)" >&2
+  exit 2
+fi
 body=$(mktemp)
 fail=0
 
@@ -25,14 +30,22 @@ check /privacy          200 '<title>Privacy Notice'    "$base/privacy"
 check /robots.txt       200 '^User-agent:'             "$base/robots.txt"
 check /llms.txt         200 '^# TaiwanHaul'            "$base/llms.txt"
 check font              200 '^wOF2'                    "$base/assets/fonts/TwemojiCountryFlags.woff2"
-# Search: parse the JSON and require at least one result so an empty or misconfigured index fails smoke.
+# Search: parse the JSON; set SMOKE_REQUIRE_NONEMPTY=1 post-cutover to require non-empty results.
+# Default (0) accepts [] so pre-cutover staging and rollback runs do not fail on an unseeded index.
 meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/search?q=pineapple%20cake&locale=en&market=SG") || meta=curl-error
 type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
+if [[ $require_nonempty == 1 ]]; then
+  search_jq='length == 1 and (.[0].results | type == "array" and length > 0)'
+  search_want='non-empty results array'
+else
+  search_jq='length == 1 and (.[0].results | type == "array")'
+  search_want='results array'
+fi
 if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
-  && jq -se 'length == 1 and (.[0].results | type == "array" and length > 0)' "$body" >/dev/null 2>&1; then
+  && jq -se "$search_jq" "$body" >/dev/null 2>&1; then
   echo "ok   /api/search"
 else
-  echo "FAIL /api/search: got $meta, want 200 application/json with one JSON document holding a non-empty results array"
+  echo "FAIL /api/search: got $meta, want 200 application/json with one JSON document holding a $search_want"
   fail=1
 fi
 check /api/contact      400 '"error":"validation"'     -X POST -H 'Content-Type: application/json' -H "Origin: $base" -d '{}' "$base/api/contact"

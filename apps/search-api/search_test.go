@@ -1,14 +1,13 @@
 package main
 
 import (
-	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
+	_ "modernc.org/sqlite"
 )
 
 func TestValidateQuery(t *testing.T) {
@@ -200,78 +200,71 @@ func TestBuildOffersQuerySQL(t *testing.T) {
 	}
 }
 
-type stubQueryResult struct {
-	cols []string
-	rows [][]driver.Value
-}
-
-type stubRows struct {
-	cols []string
-	rows [][]driver.Value
-	idx  int
-}
-
-func (r *stubRows) Columns() []string { return r.cols }
-func (r *stubRows) Close() error      { return nil }
-func (r *stubRows) Next(dest []driver.Value) error {
-	if r.idx >= len(r.rows) {
-		return io.EOF
+func TestSearchSQLiteIntegration(t *testing.T) {
+	sqlDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
 	}
-	copy(dest, r.rows[r.idx])
-	r.idx++
-	return nil
-}
-
-type stubConn struct {
-	results []stubQueryResult
-	idx     int
-}
-
-func (c *stubConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
-func (c *stubConn) Close() error                        { return nil }
-func (c *stubConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
-func (c *stubConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
-	res := c.results[c.idx]
-	c.idx++
-	return &stubRows{cols: res.cols, rows: res.rows}, nil
-}
-
-type stubConnector struct{ results []stubQueryResult }
-
-func (c stubConnector) Connect(context.Context) (driver.Conn, error) {
-	return &stubConn{results: c.results}, nil
-}
-func (c stubConnector) Driver() driver.Driver { return nil }
-
-func TestSearchDirectShopNullablePlatform(t *testing.T) {
-	sqlDB := sql.OpenDB(stubConnector{results: []stubQueryResult{
-		{
-			cols: []string{"id", "brand", "name", "model", "variant_id", "variant_name", "exact", "direct"},
-			rows: [][]driver.Value{
-				{"p1", "Sugar & Spice", "法式牛軋糖", "", "v1", "400g", int64(0), int64(0)},
-			},
-		},
-		{
-			cols: []string{"product_id", "locale", "alias"},
-			rows: [][]driver.Value{
-				{"p1", "zh-TW", "法式牛軋糖"},
-			},
-		},
-		{
-			cols: []string{"id", "variant_id", "outbound_link", "amount", "checked_on", "merchant_id", "merchant_name", "platform_id", "platform_name"},
-			rows: [][]driver.Value{
-				{"o1", "v1", "https://www.sugar.com.tw/products/nougat", int64(420), "2026-12-15", "m-brand", "糖村官方網站", nil, nil},
-				{"o2", "v1", "https://example.com/o2", int64(450), "2026-12-15", "m-legacy", "Example Mall", "pf1", "Example Mall"},
-			},
-		},
-	}})
 	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+
+	if _, err := sqlDB.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		t.Fatalf("enable foreign_keys: %v", err)
+	}
+	for _, rel := range []string{
+		filepath.Join("migrations", "0001_product_index.sql"),
+		filepath.Join("migrations", "0002_fx_rates.sql"),
+		filepath.Join("testdata", "fixture.sql"),
+		filepath.Join("migrations", "0003_brand_direct_shops.sql"),
+	} {
+		rawSQL, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatalf("begin tx for %s: %v", rel, err)
+		}
+		if _, err := tx.Exec(string(rawSQL)); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("exec %s: %v", rel, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit %s: %v", rel, err)
+		}
+	}
+
+	fkRows, err := sqlDB.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	defer fkRows.Close()
+	if fkRows.Next() {
+		t.Fatalf("unexpected foreign key violation after migrations")
+	}
+
+	// Add brand direct-shop Merchant (platform_id IS NULL), visible & hidden Offers,
+	// and a Product whose only Offer is hidden.
+	if _, err := sqlDB.Exec(`
+		INSERT INTO merchants (id, name, platform_id, platform_operated)
+		VALUES ('m-brand', 'Brand Official Shop', NULL, 0);
+		INSERT INTO products (id, brand, name, model, category)
+		VALUES ('p-hidden-only', 'Hidden Brand', '鳳梨酥隱藏款', '', 'food');
+		INSERT INTO variants (id, product_id, name)
+		VALUES ('v-hidden-only', 'p-hidden-only', '6 入');
+		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+			('o-brand-visible', 'v1', 'm-brand', 'https://brand.example/p1', 420, '2026-12-15', 0),
+			('o-brand-hidden', 'v1', 'm-brand', 'https://brand.example/p1-old', 390, '2026-12-10', 1),
+			('o-only-hidden', 'v-hidden-only', 'm-brand', 'https://brand.example/hidden', 500, '2026-12-15', 1);
+	`); err != nil {
+		t.Fatalf("seed brand direct-shop data: %v", err)
+	}
 
 	svc := newSearchService(bun.NewDB(sqlDB, sqlitedialect.New()))
 	mux := http.NewServeMux()
 	handler := api.HandlerWithOptions(svc, api.StdHTTPServerOptions{BaseRouter: mux})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/search?q=nougat&locale=en&market=SG", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/search?q="+url.QueryEscape("鳳梨酥")+"&locale=zh-TW&market=SG", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -280,6 +273,10 @@ func TestSearchDirectShopNullablePlatform(t *testing.T) {
 
 	var raw struct {
 		Results []struct {
+			ID      string `json:"id"`
+			Variant struct {
+				ID string `json:"id"`
+			} `json:"variant"`
 			Offers []struct {
 				ID       string          `json:"id"`
 				Merchant json.RawMessage `json:"merchant"`
@@ -289,14 +286,41 @@ func TestSearchDirectShopNullablePlatform(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("unmarshal raw: %v", err)
 	}
-	if len(raw.Results) != 1 || len(raw.Results[0].Offers) != 2 {
-		t.Fatalf("unexpected results: %s", rec.Body.String())
+
+	var variantIDs []string
+	var v1Offers []struct {
+		ID       string          `json:"id"`
+		Merchant json.RawMessage `json:"merchant"`
 	}
-	if strings.Contains(string(raw.Results[0].Offers[0].Merchant), `"platform"`) {
-		t.Fatalf("brand direct-shop merchant must omit platform: %s", raw.Results[0].Offers[0].Merchant)
+	for _, r := range raw.Results {
+		variantIDs = append(variantIDs, r.Variant.ID)
+		if r.ID == "p-hidden-only" {
+			t.Fatalf("hidden-only product must be excluded from search results: %s", rec.Body.String())
+		}
+		if r.Variant.ID == "v1" {
+			v1Offers = r.Offers
+		}
 	}
-	if !strings.Contains(string(raw.Results[0].Offers[1].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
-		t.Fatalf("legacy platform merchant must keep platform: %s", raw.Results[0].Offers[1].Merchant)
+	if !reflect.DeepEqual(variantIDs, []string{"v1", "v2", "v3"}) {
+		t.Fatalf("variantIDs=%v, want [v1 v2 v3]", variantIDs)
+	}
+	if len(v1Offers) != 3 {
+		t.Fatalf("v1 offers count=%d, want 3 (o-brand-visible, o1, o3; o-brand-hidden excluded): %+v", len(v1Offers), v1Offers)
+	}
+	if v1Offers[0].ID != "o-brand-visible" {
+		t.Fatalf("first v1 offer=%s, want o-brand-visible", v1Offers[0].ID)
+	}
+	if strings.Contains(string(v1Offers[0].Merchant), `"platform"`) {
+		t.Fatalf("brand direct-shop merchant must omit platform: %s", v1Offers[0].Merchant)
+	}
+	if !strings.Contains(string(v1Offers[0].Merchant), `"name":"Brand Official Shop"`) {
+		t.Fatalf("unexpected brand direct-shop merchant: %s", v1Offers[0].Merchant)
+	}
+	if v1Offers[1].ID != "o1" || !strings.Contains(string(v1Offers[1].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
+		t.Fatalf("legacy platform offer o1 mismatch: %+v %s", v1Offers[1].ID, v1Offers[1].Merchant)
+	}
+	if v1Offers[2].ID != "o3" || !strings.Contains(string(v1Offers[2].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
+		t.Fatalf("visible legacy offer o3 mismatch: %+v %s", v1Offers[2].ID, v1Offers[2].Merchant)
 	}
 }
 

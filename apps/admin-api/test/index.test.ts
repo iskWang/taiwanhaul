@@ -186,33 +186,9 @@ test('0003_brand_direct_shops allows nullable platform_id and hides offers clean
     sqlite.exec("INSERT INTO offers (id, variant_id, merchant_id, outbound_link, hidden) VALUES ('o-bad', 'v1', 'm-brand', 'https://brand.example/bad', 2)");
   });
 
-  // Search query: hidden-only product is excluded; brand direct-shop product is included.
-  const variants = sqlite.query(`
-    SELECT p.id, v.id AS variant_id
-    FROM products AS p
-    JOIN variants AS v ON v.product_id = p.id
-    JOIN offers AS o ON o.variant_id = v.id AND o.hidden = 0
-    JOIN merchants AS m ON m.id = o.merchant_id
-    WHERE instr(lower(p.name), lower('鳳梨酥')) > 0
-    GROUP BY p.id, v.id
-    ORDER BY v.id ASC
-  `).all() as { id: string; variant_id: string }[];
-  assert.deepEqual(variants.map((r) => r.variant_id), ['v1', 'v2', 'v3']);
-
-  // Offers query: LEFT JOIN platforms returns NULL platform for brand direct-shop and excludes hidden offers.
-  const offers = sqlite.query(`
-    SELECT o.id, m.id AS merchant_id, m.name AS merchant_name, pl.id AS platform_id, pl.name AS platform_name
-    FROM offers AS o
-    JOIN merchants AS m ON m.id = o.merchant_id
-    LEFT JOIN platforms AS pl ON pl.id = m.platform_id
-    WHERE o.variant_id = 'v1' AND o.hidden = 0
-    ORDER BY o.id ASC
-  `).all() as { id: string; merchant_id: string; merchant_name: string; platform_id: string | null; platform_name: string | null }[];
-  assert.deepEqual(offers, [
-    { id: 'o-brand-visible', merchant_id: 'm-brand', merchant_name: 'Brand Official Shop', platform_id: null, platform_name: null },
-    { id: 'o1', merchant_id: 'm1', merchant_name: 'Example Mall', platform_id: 'pf1', platform_name: 'Example Mall' },
-    { id: 'o3', merchant_id: 'm2', merchant_name: 'Third Party Shop', platform_id: 'pf1', platform_name: 'Example Mall' },
-  ]);
+  assert.equal(count(sqlite, "SELECT COUNT(*) n FROM merchants WHERE id = 'm-brand' AND platform_id IS NULL"), 1);
+  assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM offers WHERE hidden = 1'), 2);
+  assert.deepEqual(sqlite.query('PRAGMA foreign_key_check').all(), []);
 
   sqlite.close();
 });
