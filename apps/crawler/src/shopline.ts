@@ -221,7 +221,10 @@ export function parseShoplineProduct(html: string, _pageUrl: string): ShoplinePr
       }
       return 'unknown';
     };
-    const variations: unknown[] = Array.isArray(p.variations) ? p.variations : [];
+    // Require explicit variations array; fail closed when missing or malformed so callers
+    // never mistake broken/truncated variation markup for a genuine no-variation product.
+    if (!Array.isArray(p.variations)) return null;
+    const variations: unknown[] = p.variations;
     const variants: ShoplineVariant[] = variations.map((value) => {
       if (!isRecord(value) || typeof value.key !== 'string') throw new Error('Invalid variation');
       const translations = value.fields_translations;
