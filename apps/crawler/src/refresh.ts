@@ -171,6 +171,10 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
   let skipped = 0;
 
   for (const row of rows) {
+    if (!Object.prototype.hasOwnProperty.call(offerSpecs, row.id)) {
+      skipped++;
+      continue;
+    }
     let parsed: URL;
     try {
       parsed = new URL(row.outbound_link);

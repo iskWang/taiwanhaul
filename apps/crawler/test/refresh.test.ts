@@ -235,7 +235,17 @@ describe('refreshAllowlistedOffers', () => {
       return new Response('<html><head><title>Just a moment...</title></head></html>', { status: 200 });
     }) as typeof fetch;
 
-    const summary = await refreshAllowlistedOffers({ DB: db }, { fetchImpl, sleep: async () => {} });
+    const summary = await refreshAllowlistedOffers(
+      { DB: db },
+      {
+        fetchImpl,
+        sleep: async () => {},
+        offerSpecs: {
+          'o-1': { kind: 'no_variation' },
+          'o-2': { kind: 'no_variation' },
+        },
+      },
+    );
 
     expect(summary).toEqual({
       shopsChecked: 1,
@@ -351,12 +361,14 @@ describe('refreshAllowlistedOffers', () => {
   test('stops shop on oversized Crawl-delay, HTML/challenge robots.txt, robots disallow, or redirect to disallowed path', async () => {
     // 1. Crawl-delay > 60s stops shop without shortening delay
     const rows1: OfferRow[] = [makeOffer({ id: 'o-1' })];
+    const spec1: Record<string, OfferMatchSpec> = { 'o-1': { kind: 'no_variation' } };
     const { db: db1 } = createFakeDb(rows1);
     const s1 = await refreshAllowlistedOffers(
       { DB: db1 },
       {
         fetchImpl: (async () => new Response('User-agent: *\nCrawl-delay: 120\n', { status: 200 })) as typeof fetch,
         sleep: async () => {},
+        offerSpecs: spec1,
       },
     );
     expect(s1.stoppedShops).toEqual(['www.vigorkobo.com']);
@@ -374,6 +386,7 @@ describe('refreshAllowlistedOffers', () => {
             headers: { 'content-type': 'text/html' },
           })) as typeof fetch,
         sleep: async () => {},
+        offerSpecs: spec1,
       },
     );
     expect(s2.stoppedShops).toEqual(['www.vigorkobo.com']);
@@ -391,6 +404,7 @@ describe('refreshAllowlistedOffers', () => {
         fetchImpl: (async () => new Response('User-agent: *\nDisallow: /products/a-blocked\n', { status: 200 })) as typeof fetch,
         sleep: async () => {},
         now: new Date('1970-01-01T00:00:00Z'),
+        offerSpecs: { 'o-dis': { kind: 'no_variation' }, 'o-ok': { kind: 'no_variation' } },
       },
     );
     expect(s3.stoppedShops).toEqual(['www.vigorkobo.com']);
@@ -418,6 +432,7 @@ describe('refreshAllowlistedOffers', () => {
         }) as typeof fetch,
         sleep: async () => {},
         now: new Date('1970-01-01T00:00:00Z'),
+        offerSpecs: { 'o-redir-block': { kind: 'no_variation' }, 'o-after': { kind: 'no_variation' } },
       },
     );
     expect(s4.stoppedShops).toEqual(['www.vigorkobo.com']);
@@ -550,12 +565,17 @@ describe('refreshAllowlistedOffers', () => {
         throw new Error('network error');
       }) as typeof fetch;
 
+    const offerSpecs: Record<string, OfferMatchSpec> = Object.fromEntries(
+      rows.map((r) => [r.id, { kind: 'no_variation' as const }]),
+    );
+
     const s0 = await refreshAllowlistedOffers(
       { DB: db },
       {
         fetchImpl: failingFetch(day0Fetched),
         sleep: async (ms) => { day0Sleeps.push(ms); },
         now: new Date('1970-01-01T00:00:00Z'),
+        offerSpecs,
       },
     );
     expect(s0.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
@@ -577,6 +597,7 @@ describe('refreshAllowlistedOffers', () => {
         fetchImpl: failingFetch(day1Fetched),
         sleep: async () => {},
         now: new Date('1970-01-02T00:00:00Z'),
+        offerSpecs,
       },
     );
     expect(s1.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
@@ -586,6 +607,63 @@ describe('refreshAllowlistedOffers', () => {
       'https://www.vigorkobo.com/products/p0',
       'https://www.vigorkobo.com/products/p1',
       'https://www.vigorkobo.com/products/p2',
+    ]);
+  });
+
+  test('skips unregistered offers before grouping/fetching so they never consume quota or get hidden on 404', async () => {
+    const rows: OfferRow[] = [
+      ...Array.from({ length: MAX_PAGES_PER_SHOP }, (_, i) =>
+        makeOffer({ id: `unreg-${i}`, outbound_link: `https://www.vigorkobo.com/products/a-unreg-${i}` }),
+      ),
+      makeOffer({ id: 'reg-ok', outbound_link: 'https://www.vigorkobo.com/products/z-allowlisted' }),
+    ];
+    const { db, writes } = createFakeDb(rows);
+    const fetched: string[] = [];
+    const okHtml = makeProductHtml({
+      _id: 'prod-ok',
+      title_translations: { 'zh-hant': 'Allowlisted' },
+      price: { cents: 688 },
+      quantity: 4,
+      variations: [],
+      unlimited_quantity: false,
+      out_of_stock_orderable: false,
+    });
+
+    const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetched.push(url);
+      if (url.endsWith('/robots.txt')) return new Response('', { status: 404 });
+      if (url.includes('a-unreg-')) return new Response('Not Found', { status: 404 });
+      return new Response(okHtml, { status: 200 });
+    }) as typeof fetch;
+
+    const summary = await refreshAllowlistedOffers(
+      { DB: db },
+      {
+        fetchImpl,
+        sleep: async () => {},
+        now: new Date('2026-12-16T02:00:00Z'),
+        offerSpecs: { 'reg-ok': { kind: 'no_variation' } },
+      },
+    );
+
+    expect(summary).toEqual({
+      shopsChecked: 1,
+      pagesFetched: 1,
+      updated: 1,
+      hidden: 0,
+      skipped: MAX_PAGES_PER_SHOP,
+      stoppedShops: [],
+    });
+    expect(fetched).toEqual([
+      'https://www.vigorkobo.com/robots.txt',
+      'https://www.vigorkobo.com/products/z-allowlisted',
+    ]);
+    expect(writes).toEqual([
+      {
+        sql: 'UPDATE offers SET amount = ?, checked_on = ?, hidden = 0 WHERE id = ?',
+        values: [688, '2026-12-16', 'reg-ok'],
+      },
     ]);
   });
 });
