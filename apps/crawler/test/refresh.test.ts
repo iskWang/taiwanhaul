@@ -233,7 +233,7 @@ describe('refreshAllowlistedOffers', () => {
     const rows: OfferRow[] = [
       makeOffer({ id: 'o-non-allow', outbound_link: 'https://evil.example.com/products/1' }),
       makeOffer({ id: 'o-http', outbound_link: 'http://www.vigorkobo.com/products/http-only' }),
-      makeOffer({ id: 'o-redir', outbound_link: 'https://www.vigorkobo.com/products/redir' }),
+      makeOffer({ id: 'o-redir', outbound_link: 'https://www.vigorkobo.com/products/redir', checked_on: '2026-11-01' }),
       ...Array.from({ length: MAX_PAGES_PER_SHOP + 1 }, (_, i) =>
         makeOffer({ id: `o-p${i}`, outbound_link: `https://www.vigorkobo.com/products/p${i}` }),
       ),
@@ -274,5 +274,129 @@ describe('refreshAllowlistedOffers', () => {
     worker.scheduled({}, { DB: db }, { waitUntil(work) { scheduledWork = work; } });
     expect(scheduledWork !== null).toBe(true);
     await scheduledWork;
+  });
+
+  test('does not cross-apply a single remaining named variation to a missing sibling offer', async () => {
+    const rows: OfferRow[] = [
+      makeOffer({ id: 'o-box', variant_id: 'v-box', variant_name: '單盒' }),
+      makeOffer({ id: 'o-case', variant_id: 'v-case', variant_name: '一箱♥12盒' }),
+    ];
+    const { db, writes } = createFakeDb(rows);
+    // Page now only has 單盒; 一箱♥12盒 disappeared from the page.
+    const html = makeProductHtml({
+      _id: 'prod-1',
+      title_translations: { 'zh-hant': '鳳梨茶酥禮盒' },
+      unlimited_quantity: false,
+      out_of_stock_orderable: false,
+      variations: [
+        { key: 'shopline-1', fields_translations: { 'zh-hant': ['單盒'] }, price: { cents: 880 }, quantity: 5 },
+      ],
+    });
+    const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+      return new Response(html, { status: 200 });
+    }) as typeof fetch;
+
+    const summary = await refreshAllowlistedOffers(
+      { DB: db },
+      { fetchImpl, sleep: async () => {}, now: new Date('2026-12-16T02:00:00Z') },
+    );
+
+    expect(summary.updated).toBe(1);
+    expect(summary.skipped).toBe(1);
+    expect(writes).toEqual([
+      {
+        sql: 'UPDATE offers SET amount = ?, checked_on = ?, hidden = 0 WHERE id = ?',
+        values: [880, '2026-12-16', 'o-box'],
+      },
+    ]);
+  });
+
+  test('stops shop on oversized Crawl-delay, HTML/challenge robots.txt, or robots.txt disallow', async () => {
+    // 1. Crawl-delay > 60s stops shop without shortening delay
+    const rows1: OfferRow[] = [makeOffer({ id: 'o-1' })];
+    const { db: db1 } = createFakeDb(rows1);
+    const s1 = await refreshAllowlistedOffers(
+      { DB: db1 },
+      {
+        fetchImpl: (async () => new Response('User-agent: *\nCrawl-delay: 120\n', { status: 200 })) as typeof fetch,
+        sleep: async () => {},
+      },
+    );
+    expect(s1.stoppedShops).toEqual(['www.vigorkobo.com']);
+    expect(s1.pagesFetched).toBe(0);
+    expect(s1.skipped).toBe(1);
+
+    // 2. 200 HTML challenge returned for robots.txt stops shop
+    const { db: db2 } = createFakeDb(rows1);
+    const s2 = await refreshAllowlistedOffers(
+      { DB: db2 },
+      {
+        fetchImpl: (async () =>
+          new Response('<!doctype html><html><head><title>Just a moment...</title></head></html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          })) as typeof fetch,
+        sleep: async () => {},
+      },
+    );
+    expect(s2.stoppedShops).toEqual(['www.vigorkobo.com']);
+    expect(s2.pagesFetched).toBe(0);
+
+    // 3. Disallowed URL stops the entire shop (does not continue to later URLs)
+    const rows3: OfferRow[] = [
+      makeOffer({ id: 'o-dis', outbound_link: 'https://www.vigorkobo.com/products/a-blocked', checked_on: '2026-12-01' }),
+      makeOffer({ id: 'o-ok', outbound_link: 'https://www.vigorkobo.com/products/b-allowed', checked_on: '2026-12-02' }),
+    ];
+    const { db: db3 } = createFakeDb(rows3);
+    const s3 = await refreshAllowlistedOffers(
+      { DB: db3 },
+      {
+        fetchImpl: (async () => new Response('User-agent: *\nDisallow: /products/a-blocked\n', { status: 200 })) as typeof fetch,
+        sleep: async () => {},
+      },
+    );
+    expect(s3.stoppedShops).toEqual(['www.vigorkobo.com']);
+    expect(s3.pagesFetched).toBe(0);
+    expect(s3.skipped).toBe(2);
+  });
+
+  test('counts thrown fetches against quota/pacing and rotates stalest URLs first', async () => {
+    const rows: OfferRow[] = [
+      makeOffer({ id: 'o-fresh', outbound_link: 'https://www.vigorkobo.com/products/p-fresh', checked_on: '2026-12-16' }),
+      makeOffer({ id: 'o-null', outbound_link: 'https://www.vigorkobo.com/products/p-null', checked_on: null }),
+      makeOffer({ id: 'o-old1', outbound_link: 'https://www.vigorkobo.com/products/p-old1', checked_on: '2026-12-01' }),
+      makeOffer({ id: 'o-old2', outbound_link: 'https://www.vigorkobo.com/products/p-old2', checked_on: '2026-12-02' }),
+      makeOffer({ id: 'o-old3', outbound_link: 'https://www.vigorkobo.com/products/p-old3', checked_on: '2026-12-03' }),
+      makeOffer({ id: 'o-old4', outbound_link: 'https://www.vigorkobo.com/products/p-old4', checked_on: '2026-12-04' }),
+    ];
+    const { db } = createFakeDb(rows);
+    const fetchedUrls: string[] = [];
+    const sleeps: number[] = [];
+
+    const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+      fetchedUrls.push(url);
+      throw new Error('network error');
+    }) as typeof fetch;
+
+    const summary = await refreshAllowlistedOffers(
+      { DB: db },
+      { fetchImpl, sleep: async (ms) => { sleeps.push(ms); } },
+    );
+
+    expect(summary.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
+    expect(summary.skipped).toBe(6);
+    expect(sleeps).toEqual([MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS]);
+    // Stalest 5 fetched (null, Dec 1..4); Dec 16 skipped due to 5-page cap
+    expect(fetchedUrls).toEqual([
+      'https://www.vigorkobo.com/products/p-null',
+      'https://www.vigorkobo.com/products/p-old1',
+      'https://www.vigorkobo.com/products/p-old2',
+      'https://www.vigorkobo.com/products/p-old3',
+      'https://www.vigorkobo.com/products/p-old4',
+    ]);
   });
 });

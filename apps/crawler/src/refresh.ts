@@ -10,7 +10,7 @@ export const ELIGIBLE_HOSTS: ReadonlySet<string> = new Set([
 ]);
 export const MAX_PAGES_PER_SHOP = 5;
 export const MIN_DELAY_MS = 5_000;
-export const MAX_CRAWL_DELAY_MS = 30_000;
+export const MAX_SUPPORTED_CRAWL_DELAY_MS = 60_000;
 
 export type OfferRow = {
   id: string;
@@ -67,7 +67,10 @@ function normalizeLabel(value: string): string {
 
 export function matchVariant(product: ShoplineProductResult, offer: Pick<OfferRow, 'variant_id' | 'variant_name'>): ShoplineVariant | null {
   if (product.variants.length === 0) return null;
-  if (product.variants.length === 1) return product.variants[0];
+  // Auto-match only for genuine no-variation products (single synthetic variant with empty label).
+  if (product.variants.length === 1 && product.variants[0].label === '') {
+    return product.variants[0];
+  }
 
   const byId = product.variants.find((v) => v.id === offer.variant_id);
   if (byId) return byId;
@@ -179,6 +182,12 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
       }
       if (robotsRes.ok) {
         robotsText = await robotsRes.text();
+        const ct = (robotsRes.headers.get('content-type') ?? '').toLowerCase();
+        if (isChallengePage(robotsRes.status, robotsText) || ct.includes('text/html') || /^\s*<(?:!doctype\s+html|html\b)/i.test(robotsText)) {
+          stoppedShops.push(host);
+          skipped += shopOfferCount;
+          continue;
+        }
       } else if (robotsRes.status !== 404) {
         skipped += shopOfferCount;
         continue;
@@ -195,9 +204,22 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
       continue;
     }
 
-    const delayMs = Math.min(MAX_CRAWL_DELAY_MS, Math.max(MIN_DELAY_MS, policy.crawlDelayMs));
+    if (policy.crawlDelayMs > MAX_SUPPORTED_CRAWL_DELAY_MS) {
+      // Never shorten a shop's requested Crawl-delay; skip the shop if it exceeds Worker budget.
+      stoppedShops.push(host);
+      skipped += shopOfferCount;
+      continue;
+    }
+
+    const delayMs = Math.max(MIN_DELAY_MS, policy.crawlDelayMs);
     let fetchedForShop = 0;
-    const entries = [...urlMap.entries()];
+
+    // Sort URLs stalest-first (null/oldest checked_on first) so shops with >5 URLs rotate across runs.
+    const entries = [...urlMap.entries()].sort(([urlA, offersA], [urlB, offersB]) => {
+      const minA = offersA.reduce((min, o) => ((o.checked_on ?? '') < min ? (o.checked_on ?? '') : min), '9999-99-99');
+      const minB = offersB.reduce((min, o) => ((o.checked_on ?? '') < min ? (o.checked_on ?? '') : min), '9999-99-99');
+      return minA !== minB ? minA.localeCompare(minB) : urlA.localeCompare(urlB);
+    });
 
     for (let idx = 0; idx < entries.length; idx++) {
       const [url, offers] = entries[idx];
@@ -208,21 +230,27 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
 
       const parsedUrl = new URL(url);
       if (!isPathAllowed(policy, parsedUrl.pathname + parsedUrl.search)) {
-        skipped += offers.length;
-        continue;
+        // ADR 0005: stop reading the shop on robots.txt disallow.
+        stoppedShops.push(host);
+        for (let rem = idx; rem < entries.length; rem++) {
+          skipped += entries[rem][1].length;
+        }
+        break;
       }
 
       if (fetchedForShop > 0) {
         await sleep(delayMs);
       }
 
+      // Count attempt before network call so failures still consume per-shop quota and trigger pacing.
+      fetchedForShop++;
+      pagesFetched++;
+
       let res: Response;
       let finalUrl = url;
       let html = '';
       try {
         const fetched = await fetchSameHostHttps(url, host, fetchImpl, policy);
-        fetchedForShop++;
-        pagesFetched++;
         if (!fetched) {
           skipped += offers.length;
           continue;
