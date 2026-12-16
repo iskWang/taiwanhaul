@@ -10,6 +10,15 @@ if [[ $require_nonempty != 0 && $require_nonempty != 1 ]]; then
   echo "usage: SMOKE_REQUIRE_NONEMPTY must be 0 or 1 (got: $require_nonempty)" >&2
   exit 2
 fi
+skip_health=${SMOKE_SKIP_HEALTH:-0}
+if [[ $skip_health != 0 && $skip_health != 1 ]]; then
+  echo "usage: SMOKE_SKIP_HEALTH must be 0 or 1 (got: $skip_health)" >&2
+  exit 2
+fi
+if [[ $skip_health == 1 && -n $expected_sha ]]; then
+  echo "usage: SMOKE_SKIP_HEALTH=1 cannot be combined with expected-sha (legacy pre-#70 Workers do not expose /api/health SHA)" >&2
+  exit 2
+fi
 body=$(mktemp)
 fail=0
 
@@ -32,22 +41,27 @@ check /robots.txt       200 '^User-agent:'             "$base/robots.txt"
 check /llms.txt         200 '^# TaiwanHaul'            "$base/llms.txt"
 check font              200 '^wOF2'                    "$base/assets/fonts/TwemojiCountryFlags.woff2"
 # Health: require 200 JSON, D1 ok, status ok or degraded (stale/missing FX still serves TWD), and expected SHA if given.
-meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/health") || meta=curl-error
-type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
-if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
-  && jq -se --arg want_sha "$expected_sha" '
-    length == 1
-    and (.[0].status == "ok" or .[0].status == "degraded")
-    and .[0].checks.d1 == "ok"
-    and (.[0].sha | type == "string" and length > 0 and . != "unknown")
-    and ($want_sha == "" or .[0].sha == $want_sha)
-  ' "$body" >/dev/null 2>&1; then
-  health_status=$(jq -r '.status' "$body")
-  health_sha=$(jq -r '.sha' "$body")
-  echo "ok   /api/health ($health_status, sha=$health_sha)"
+# Set SMOKE_SKIP_HEALTH=1 ONLY for legacy pre-#70 rollback targets that lack /api/health.
+if [[ $skip_health == 1 ]]; then
+  echo "skip /api/health (SMOKE_SKIP_HEALTH=1 legacy mode; SHA not verified via /api/health)"
 else
-  echo "FAIL /api/health: got $meta, body=$(cat "$body"), want 200 application/json with d1=ok, status=ok|degraded${expected_sha:+, sha=$expected_sha}"
-  fail=1
+  meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/health") || meta=curl-error
+  type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
+  if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
+    && jq -se --arg want_sha "$expected_sha" '
+      length == 1
+      and (.[0].status == "ok" or .[0].status == "degraded")
+      and .[0].checks.d1 == "ok"
+      and (.[0].sha | type == "string" and length > 0 and . != "unknown")
+      and ($want_sha == "" or .[0].sha == $want_sha)
+    ' "$body" >/dev/null 2>&1; then
+    health_status=$(jq -r '.status' "$body")
+    health_sha=$(jq -r '.sha' "$body")
+    echo "ok   /api/health ($health_status, sha=$health_sha)"
+  else
+    echo "FAIL /api/health: got $meta, body=$(cat "$body"), want 200 application/json with d1=ok, status=ok|degraded${expected_sha:+, sha=$expected_sha}"
+    fail=1
+  fi
 fi
 # Search: parse the JSON; set SMOKE_REQUIRE_NONEMPTY=1 post-cutover to require non-empty results.
 # Default (0) accepts [] so pre-cutover staging and rollback runs do not fail on an unseeded index.

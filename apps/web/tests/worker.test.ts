@@ -709,8 +709,10 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
   const baseUrl = `http://127.0.0.1:${address.port}`;
   const smokePath = fileURLToPath(new URL('../../../scripts/smoke.sh', import.meta.url));
 
-  const runSmoke = (expectedSha?: string) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn('bash', expectedSha ? [smokePath, baseUrl, expectedSha] : [smokePath, baseUrl]);
+  const runSmoke = (expectedSha?: string, extraEnv?: Record<string, string>) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn('bash', expectedSha ? [smokePath, baseUrl, expectedSha] : [smokePath, baseUrl], {
+      env: { ...process.env, ...extraEnv },
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
@@ -740,6 +742,20 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     const d1Down = await runSmoke(TEST_SHA);
     assert.notEqual(d1Down.status, 0);
     assert.match(d1Down.stdout, /FAIL \/api\/health/);
+
+    // 5. Legacy pre-#70 Worker (404 /api/health) with SMOKE_SKIP_HEALTH=1 -> pass without claiming SHA check
+    healthStatus = 404;
+    const legacy = await runSmoke(undefined, { SMOKE_SKIP_HEALTH: '1' });
+    assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
+    assert.match(legacy.stdout, /skip \/api\/health/);
+
+    // 6. SMOKE_SKIP_HEALTH=1 combined with expected-sha -> usage error (exit 2)
+    const skipWithSha = await runSmoke(TEST_SHA, { SMOKE_SKIP_HEALTH: '1' });
+    assert.equal(skipWithSha.status, 2);
+
+    // 7. Invalid SMOKE_SKIP_HEALTH value -> usage error (exit 2)
+    const badSkip = await runSmoke(undefined, { SMOKE_SKIP_HEALTH: 'yes' });
+    assert.equal(badSkip.status, 2);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
