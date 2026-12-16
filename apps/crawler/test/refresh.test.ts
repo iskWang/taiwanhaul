@@ -233,7 +233,7 @@ describe('refreshAllowlistedOffers', () => {
     const rows: OfferRow[] = [
       makeOffer({ id: 'o-non-allow', outbound_link: 'https://evil.example.com/products/1' }),
       makeOffer({ id: 'o-http', outbound_link: 'http://www.vigorkobo.com/products/http-only' }),
-      makeOffer({ id: 'o-redir', outbound_link: 'https://www.vigorkobo.com/products/redir', checked_on: '2026-11-01' }),
+      makeOffer({ id: 'o-redir', outbound_link: 'https://www.vigorkobo.com/products/a-redir' }),
       ...Array.from({ length: MAX_PAGES_PER_SHOP + 1 }, (_, i) =>
         makeOffer({ id: `o-p${i}`, outbound_link: `https://www.vigorkobo.com/products/p${i}` }),
       ),
@@ -251,13 +251,17 @@ describe('refreshAllowlistedOffers', () => {
     const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow:\n', { status: 200 });
-      if (url.endsWith('/redir')) {
+      if (url.endsWith('/a-redir')) {
         return new Response(null, { status: 302, headers: { location: 'https://other.example.com/pwn' } });
       }
       return new Response(okHtml, { status: 200 });
     }) as typeof fetch;
 
-    const summary = await refreshAllowlistedOffers({ DB: db }, { fetchImpl, sleep: async () => {} });
+    // Pick a date whose (taipeiDayIndex * 5) % 7 === 0 so a-redir is index 0
+    const summary = await refreshAllowlistedOffers(
+      { DB: db },
+      { fetchImpl, sleep: async () => {}, now: new Date('1970-01-01T00:00:00Z') },
+    );
 
     expect(summary.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
     expect(summary.updated).toBe(MAX_PAGES_PER_SHOP - 1);
@@ -313,7 +317,7 @@ describe('refreshAllowlistedOffers', () => {
     ]);
   });
 
-  test('stops shop on oversized Crawl-delay, HTML/challenge robots.txt, or robots.txt disallow', async () => {
+  test('stops shop on oversized Crawl-delay, HTML/challenge robots.txt, robots disallow, or redirect to disallowed path', async () => {
     // 1. Crawl-delay > 60s stops shop without shortening delay
     const rows1: OfferRow[] = [makeOffer({ id: 'o-1' })];
     const { db: db1 } = createFakeDb(rows1);
@@ -346,8 +350,8 @@ describe('refreshAllowlistedOffers', () => {
 
     // 3. Disallowed URL stops the entire shop (does not continue to later URLs)
     const rows3: OfferRow[] = [
-      makeOffer({ id: 'o-dis', outbound_link: 'https://www.vigorkobo.com/products/a-blocked', checked_on: '2026-12-01' }),
-      makeOffer({ id: 'o-ok', outbound_link: 'https://www.vigorkobo.com/products/b-allowed', checked_on: '2026-12-02' }),
+      makeOffer({ id: 'o-dis', outbound_link: 'https://www.vigorkobo.com/products/a-blocked' }),
+      makeOffer({ id: 'o-ok', outbound_link: 'https://www.vigorkobo.com/products/b-allowed' }),
     ];
     const { db: db3 } = createFakeDb(rows3);
     const s3 = await refreshAllowlistedOffers(
@@ -355,48 +359,153 @@ describe('refreshAllowlistedOffers', () => {
       {
         fetchImpl: (async () => new Response('User-agent: *\nDisallow: /products/a-blocked\n', { status: 200 })) as typeof fetch,
         sleep: async () => {},
+        now: new Date('1970-01-01T00:00:00Z'),
       },
     );
     expect(s3.stoppedShops).toEqual(['www.vigorkobo.com']);
     expect(s3.pagesFetched).toBe(0);
     expect(s3.skipped).toBe(2);
+
+    // 4. Redirect to a robots-disallowed path stops the entire shop immediately
+    const rows4: OfferRow[] = [
+      makeOffer({ id: 'o-redir-block', outbound_link: 'https://www.vigorkobo.com/products/a-start' }),
+      makeOffer({ id: 'o-after', outbound_link: 'https://www.vigorkobo.com/products/b-next' }),
+    ];
+    const { db: db4 } = createFakeDb(rows4);
+    const fetched4: string[] = [];
+    const s4 = await refreshAllowlistedOffers(
+      { DB: db4 },
+      {
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          fetched4.push(url);
+          if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow: /private/\n', { status: 200 });
+          if (url.endsWith('/a-start')) {
+            return new Response(null, { status: 302, headers: { location: '/private/hidden' } });
+          }
+          return new Response('should not fetch b-next', { status: 200 });
+        }) as typeof fetch,
+        sleep: async () => {},
+        now: new Date('1970-01-01T00:00:00Z'),
+      },
+    );
+    expect(s4.stoppedShops).toEqual(['www.vigorkobo.com']);
+    expect(s4.pagesFetched).toBe(1);
+    expect(s4.skipped).toBe(2);
+    expect(fetched4).toEqual([
+      'https://www.vigorkobo.com/robots.txt',
+      'https://www.vigorkobo.com/products/a-start',
+    ]);
   });
 
-  test('counts thrown fetches against quota/pacing and rotates stalest URLs first', async () => {
-    const rows: OfferRow[] = [
-      makeOffer({ id: 'o-fresh', outbound_link: 'https://www.vigorkobo.com/products/p-fresh', checked_on: '2026-12-16' }),
-      makeOffer({ id: 'o-null', outbound_link: 'https://www.vigorkobo.com/products/p-null', checked_on: null }),
-      makeOffer({ id: 'o-old1', outbound_link: 'https://www.vigorkobo.com/products/p-old1', checked_on: '2026-12-01' }),
-      makeOffer({ id: 'o-old2', outbound_link: 'https://www.vigorkobo.com/products/p-old2', checked_on: '2026-12-02' }),
-      makeOffer({ id: 'o-old3', outbound_link: 'https://www.vigorkobo.com/products/p-old3', checked_on: '2026-12-03' }),
-      makeOffer({ id: 'o-old4', outbound_link: 'https://www.vigorkobo.com/products/p-old4', checked_on: '2026-12-04' }),
-    ];
-    const { db } = createFakeDb(rows);
-    const fetchedUrls: string[] = [];
-    const sleeps: number[] = [];
-
-    const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow:\n', { status: 200 });
-      fetchedUrls.push(url);
-      throw new Error('network error');
-    }) as typeof fetch;
-
-    const summary = await refreshAllowlistedOffers(
-      { DB: db },
-      { fetchImpl, sleep: async (ms) => { sleeps.push(ms); } },
+  test('fails closed on unlabeled real variation and on missing variations for multi-offer URLs', async () => {
+    // 1. Real variation with absent fields_translations (label: '', id !== product.id) must not auto-match
+    const rows1: OfferRow[] = [makeOffer({ id: 'o-single', variant_id: 'v-curated', variant_name: '10入' })];
+    const { db: db1, writes: w1 } = createFakeDb(rows1);
+    const unlabeledVarHtml = makeProductHtml({
+      _id: 'prod-real',
+      title_translations: { 'zh-hant': 'Cake' },
+      unlimited_quantity: false,
+      out_of_stock_orderable: false,
+      variations: [{ key: 'var-key-999', fields_translations: {}, price: { cents: 688 }, quantity: 5 }],
+    });
+    const s1 = await refreshAllowlistedOffers(
+      { DB: db1 },
+      {
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/robots.txt')) return new Response('', { status: 404 });
+          return new Response(unlabeledVarHtml, { status: 200 });
+        }) as typeof fetch,
+        sleep: async () => {},
+      },
     );
+    expect(s1.updated).toBe(0);
+    expect(s1.skipped).toBe(1);
+    expect(w1).toEqual([]);
 
-    expect(summary.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
-    expect(summary.skipped).toBe(6);
-    expect(sleeps).toEqual([MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS]);
-    // Stalest 5 fetched (null, Dec 1..4); Dec 16 skipped due to 5-page cap
-    expect(fetchedUrls).toEqual([
-      'https://www.vigorkobo.com/products/p-null',
-      'https://www.vigorkobo.com/products/p-old1',
-      'https://www.vigorkobo.com/products/p-old2',
-      'https://www.vigorkobo.com/products/p-old3',
-      'https://www.vigorkobo.com/products/p-old4',
+    // 2. Multi-offer URL with missing variations array in HTML must not cross-apply product price to both offers
+    const rows2: OfferRow[] = [
+      makeOffer({ id: 'o-box', variant_id: 'v-box', variant_name: '單盒' }),
+      makeOffer({ id: 'o-case', variant_id: 'v-case', variant_name: '一箱♥12盒' }),
+    ];
+    const { db: db2, writes: w2 } = createFakeDb(rows2);
+    const missingVarsHtml = makeProductHtml({
+      _id: 'prod-multi',
+      title_translations: { 'zh-hant': '鳳梨茶酥禮盒' },
+      price: { cents: 880 },
+      quantity: 5,
+      unlimited_quantity: false,
+      out_of_stock_orderable: false,
+    });
+    const s2 = await refreshAllowlistedOffers(
+      { DB: db2 },
+      {
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/robots.txt')) return new Response('', { status: 404 });
+          return new Response(missingVarsHtml, { status: 200 });
+        }) as typeof fetch,
+        sleep: async () => {},
+      },
+    );
+    expect(s2.updated).toBe(0);
+    expect(s2.skipped).toBe(2);
+    expect(w2).toEqual([]);
+  });
+
+  test('counts thrown fetches against quota/pacing and rotates across days even when earlier URLs keep failing', async () => {
+    const rows: OfferRow[] = Array.from({ length: 7 }, (_, i) =>
+      makeOffer({ id: `o-${i}`, outbound_link: `https://www.vigorkobo.com/products/p${i}`, checked_on: null }),
+    );
+    const { db } = createFakeDb(rows);
+    const day0Fetched: string[] = [];
+    const day0Sleeps: number[] = [];
+
+    const failingFetch = (bucket: string[]): typeof fetch =>
+      (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nDisallow:\n', { status: 200 });
+        bucket.push(url);
+        throw new Error('network error');
+      }) as typeof fetch;
+
+    const s0 = await refreshAllowlistedOffers(
+      { DB: db },
+      {
+        fetchImpl: failingFetch(day0Fetched),
+        sleep: async (ms) => { day0Sleeps.push(ms); },
+        now: new Date('1970-01-01T00:00:00Z'),
+      },
+    );
+    expect(s0.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
+    expect(s0.skipped).toBe(7);
+    expect(day0Sleeps).toEqual([MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS, MIN_DELAY_MS]);
+    expect(day0Fetched).toEqual([
+      'https://www.vigorkobo.com/products/p0',
+      'https://www.vigorkobo.com/products/p1',
+      'https://www.vigorkobo.com/products/p2',
+      'https://www.vigorkobo.com/products/p3',
+      'https://www.vigorkobo.com/products/p4',
+    ]);
+
+    // Next day rotates to p5, p6, p0, p1, p2 even though checked_on never advanced on Day 0
+    const day1Fetched: string[] = [];
+    const s1 = await refreshAllowlistedOffers(
+      { DB: db },
+      {
+        fetchImpl: failingFetch(day1Fetched),
+        sleep: async () => {},
+        now: new Date('1970-01-02T00:00:00Z'),
+      },
+    );
+    expect(s1.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
+    expect(day1Fetched).toEqual([
+      'https://www.vigorkobo.com/products/p5',
+      'https://www.vigorkobo.com/products/p6',
+      'https://www.vigorkobo.com/products/p0',
+      'https://www.vigorkobo.com/products/p1',
+      'https://www.vigorkobo.com/products/p2',
     ]);
   });
 });

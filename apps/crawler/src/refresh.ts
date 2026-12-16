@@ -65,31 +65,51 @@ function normalizeLabel(value: string): string {
   return value.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-export function matchVariant(product: ShoplineProductResult, offer: Pick<OfferRow, 'variant_id' | 'variant_name'>): ShoplineVariant | null {
+export function matchVariant(
+  product: ShoplineProductResult,
+  offer: Pick<OfferRow, 'variant_id' | 'variant_name'>,
+  offersForUrlCount = 1,
+): ShoplineVariant | null {
   if (product.variants.length === 0) return null;
-  // Auto-match only for genuine no-variation products (single synthetic variant with empty label).
-  if (product.variants.length === 1 && product.variants[0].label === '') {
-    return product.variants[0];
-  }
 
   const byId = product.variants.find((v) => v.id === offer.variant_id);
   if (byId) return byId;
 
   const target = normalizeLabel(offer.variant_name);
-  if (!target) return null;
-  const byLabel = product.variants.filter((v) => normalizeLabel(v.label) === target);
-  return byLabel.length === 1 ? byLabel[0] : null;
+  if (target) {
+    const byLabel = product.variants.filter((v) => normalizeLabel(v.label) === target);
+    if (byLabel.length === 1) return byLabel[0];
+  }
+
+  // Auto-match ONLY when a single curated offer points to a genuine no-variation product
+  // (synthetic product-level variant whose id === product.id and label === '').
+  // Never auto-match for multi-offer URLs or real variations with missing/empty labels.
+  if (
+    offersForUrlCount === 1 &&
+    product.variants.length === 1 &&
+    product.variants[0].label === '' &&
+    product.variants[0].id === product.id
+  ) {
+    return product.variants[0];
+  }
+
+  return null;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const MAX_REDIRECTS = 3;
+
+type SafeFetchResult =
+  | { kind: 'ok'; res: Response; finalUrl: string }
+  | { kind: 'robots_blocked' }
+  | { kind: 'error' };
 
 async function fetchSameHostHttps(
   startUrl: string,
   expectedHost: string,
   fetchImpl: typeof fetch,
   policy?: ReturnType<typeof parseRobotsTxt>,
-): Promise<{ res: Response; finalUrl: string } | null> {
+): Promise<SafeFetchResult> {
   let currentUrl = startUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await fetchImpl(currentUrl, {
@@ -98,27 +118,29 @@ async function fetchSameHostHttps(
     });
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
-      if (!location || hop === MAX_REDIRECTS) return null;
+      if (!location || hop === MAX_REDIRECTS) return { kind: 'error' };
       let next: URL;
       try {
         next = new URL(location, currentUrl);
       } catch {
-        return null;
+        return { kind: 'error' };
       }
-      if (next.protocol !== 'https:' || next.hostname !== expectedHost) return null;
-      if (policy && !isPathAllowed(policy, next.pathname + next.search)) return null;
+      if (next.protocol !== 'https:' || next.hostname !== expectedHost) return { kind: 'error' };
+      if (policy && !isPathAllowed(policy, next.pathname + next.search)) return { kind: 'robots_blocked' };
       currentUrl = next.href;
       continue;
     }
-    return { res, finalUrl: res.url || currentUrl };
+    return { kind: 'ok', res, finalUrl: res.url || currentUrl };
   }
-  return null;
+  return { kind: 'error' };
 }
 
 export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOptions = {}): Promise<RefreshSummary> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const sleep = opts.sleep ?? defaultSleep;
-  const today = taipeiDate(opts.now ?? new Date());
+  const now = opts.now ?? new Date();
+  const today = taipeiDate(now);
+  const taipeiDayIndex = Math.floor((now.getTime() + 8 * 3600 * 1000) / 86_400_000);
   const eligibleHosts = opts.eligibleHosts ?? ELIGIBLE_HOSTS;
 
   const { results: rows } = await env.DB.prepare(
@@ -170,7 +192,7 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
     const shopOfferCount = [...urlMap.values()].reduce((sum, list) => sum + list.length, 0);
     try {
       const fetchedRobots = await fetchSameHostHttps(`https://${host}/robots.txt`, host, fetchImpl);
-      if (!fetchedRobots) {
+      if (fetchedRobots.kind !== 'ok') {
         skipped += shopOfferCount;
         continue;
       }
@@ -214,12 +236,11 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
     const delayMs = Math.max(MIN_DELAY_MS, policy.crawlDelayMs);
     let fetchedForShop = 0;
 
-    // Sort URLs stalest-first (null/oldest checked_on first) so shops with >5 URLs rotate across runs.
-    const entries = [...urlMap.entries()].sort(([urlA, offersA], [urlB, offersB]) => {
-      const minA = offersA.reduce((min, o) => ((o.checked_on ?? '') < min ? (o.checked_on ?? '') : min), '9999-99-99');
-      const minB = offersB.reduce((min, o) => ((o.checked_on ?? '') < min ? (o.checked_on ?? '') : min), '9999-99-99');
-      return minA !== minB ? minA.localeCompare(minB) : urlA.localeCompare(urlB);
-    });
+    // Deterministically rotate URLs by Asia/Taipei day index so persistent failures,
+    // hidden/404 offers, or unknown inventory never starve later URLs without mutating checked_on.
+    const sortedEntries = [...urlMap.entries()].sort(([urlA], [urlB]) => urlA.localeCompare(urlB));
+    const offset = sortedEntries.length > 0 ? (taipeiDayIndex * MAX_PAGES_PER_SHOP) % sortedEntries.length : 0;
+    const entries = [...sortedEntries.slice(offset), ...sortedEntries.slice(0, offset)];
 
     for (let idx = 0; idx < entries.length; idx++) {
       const [url, offers] = entries[idx];
@@ -251,7 +272,14 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
       let html = '';
       try {
         const fetched = await fetchSameHostHttps(url, host, fetchImpl, policy);
-        if (!fetched) {
+        if (fetched.kind === 'robots_blocked') {
+          stoppedShops.push(host);
+          for (let rem = idx; rem < entries.length; rem++) {
+            skipped += entries[rem][1].length;
+          }
+          break;
+        }
+        if (fetched.kind !== 'ok') {
           skipped += offers.length;
           continue;
         }
@@ -292,7 +320,7 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
       }
 
       for (const offer of offers) {
-        const variant = matchVariant(product, offer);
+        const variant = matchVariant(product, offer, offers.length);
         if (!variant) {
           skipped++;
           continue;
