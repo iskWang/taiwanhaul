@@ -59,6 +59,14 @@ jobs:
       - run: bun run build
         env:
           CLOUDFLARE_ENV: staging
+      - name: Validate SMOKE_REQUIRE_NONEMPTY config
+        env:
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
+        run: |
+          if [ "$SMOKE_REQUIRE_NONEMPTY" != "0" ] && [ "$SMOKE_REQUIRE_NONEMPTY" != "1" ]; then
+            echo "FAIL: GitHub Environment variable SMOKE_REQUIRE_NONEMPTY must be explicitly set to 0 (pre-cutover) or 1 (post-cutover); got '${SMOKE_REQUIRE_NONEMPTY}'" >&2
+            exit 1
+          fi
       - uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CF_DEPLOY_TOKEN }}
@@ -66,7 +74,7 @@ jobs:
           command: deploy --env staging
           workingDirectory: apps/web
       - env:
-          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY || '0' }}
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
         run: scripts/smoke.sh https://taiwanhaul-staging.iskwang.workers.dev
 
   deploy-production:
@@ -86,6 +94,14 @@ jobs:
           cache-dependency-path: apps/search-api/go.sum
       - run: bun install --frozen-lockfile
       - run: bun run build
+      - name: Validate SMOKE_REQUIRE_NONEMPTY config
+        env:
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
+        run: |
+          if [ "$SMOKE_REQUIRE_NONEMPTY" != "0" ] && [ "$SMOKE_REQUIRE_NONEMPTY" != "1" ]; then
+            echo "FAIL: GitHub Environment variable SMOKE_REQUIRE_NONEMPTY must be explicitly set to 0 (pre-cutover) or 1 (post-cutover); got '${SMOKE_REQUIRE_NONEMPTY}'" >&2
+            exit 1
+          fi
       - uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CF_DEPLOY_TOKEN }}
@@ -93,5 +109,5 @@ jobs:
           command: deploy
           workingDirectory: apps/web
       - env:
-          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY || '0' }}
+          SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
         run: scripts/smoke.sh https://taiwanhaul.com
