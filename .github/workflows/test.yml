@@ -75,7 +75,7 @@ jobs:
           workingDirectory: apps/web
       - env:
           SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
-        run: scripts/smoke.sh https://taiwanhaul-staging.iskwang.workers.dev
+        run: scripts/smoke.sh https://taiwanhaul-staging.iskwang.workers.dev "$GITHUB_SHA"
 
   deploy-production:
     needs: test
@@ -110,4 +110,4 @@ jobs:
           workingDirectory: apps/web
       - env:
           SMOKE_REQUIRE_NONEMPTY: ${{ vars.SMOKE_REQUIRE_NONEMPTY }}
-        run: scripts/smoke.sh https://taiwanhaul.com
+        run: scripts/smoke.sh https://taiwanhaul.com "$GITHUB_SHA"
