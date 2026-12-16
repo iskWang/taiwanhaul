@@ -36,6 +36,8 @@ The web Worker's daily 01:00 UTC cron refreshes a single D1 `fx_rates` row from 
 
 `scripts/smoke.sh <base-url> [expected-sha]` checks `/api/health` on every deploy and rollback. Deploys in `.github/workflows/test.yml` pass `"$GITHUB_SHA"`, and `.github/workflows/rollback.yml` requires `expected_sha` (40-char hex) and passes it to `smoke.sh`, so SHA mismatch or D1 failure fails the check, while degraded FX passes.
 
+> **Rollback caveat (pre-`#70` Workers):** rolling back to a Worker version built *before* `#70` will fail the `/api/health` step in `scripts/smoke.sh` because that older version does not serve `/api/health` (SPA fallback returns HTML). If you must roll back to a pre-`#70` version, run `rollback.yml` (the `wrangler rollback` step still executes before `smoke.sh`) and verify the rolled-back version manually via `wrangler deployments list` plus `/`, `/api/search`, and `/api/contact`, or redeploy a reverted commit.
+
 ### Go/WASM latency benchmark
 
 In the generated `syumai/workers-go` wrapper (`apps/search-api/build/worker.mjs:18-43`), module loading (`mod = await loadModule()`) runs once per Worker isolate on its first `/api/search` call, whereas `new Go()`, `new WebAssembly.Instance(mod, ...)`, `go.run(instance, ctx)`, and `await readyPromise` run on **every** `/api/search` request even when the isolate is warm.
@@ -55,7 +57,7 @@ Measured locally on macOS arm64 against the built Worker (`apps/web/dist/taiwanh
 | Warm `GET /api/search` RTT | 30 | 10.6 | 14.4 | Full local HTTP round-trip on warm isolate (WASM re-init + D1 search + FX check) |
 | Warm `GET /api/health` RTT | 30 | 1.7 | 2.2 | Full local HTTP round-trip on warm isolate (pure TS + `SELECT 1` + `fx_rates`, no WASM; different D1 workload than search) |
 
-**Scope note on separation:** `router.ts` starts its `search` timer inside the fetch handler (after Worker isolate startup), so `Server-Timing: search` (and `coldStart: true` in `api_search` logs) captures first-request `loadModule()` + WASM init + D1 search rather than isolate startup itself. Likewise, `Warm /api/search` and `Warm /api/health` run different D1 queries, so their difference is an upper bound on per-request WASM instantiation + Go search execution, not isolated WASM instantiation alone.
+**Scope note on separation:** `router.ts` starts its `search` timer inside the fetch handler (after Worker isolate startup), so `Server-Timing: search` (and `coldStart: true` in `api_search` logs) captures first-request `loadModule()` + WASM init + D1 search rather than isolate startup itself. Likewise, `Warm /api/search` and `Warm /api/health` execute different D1 queries and handler paths, so comparing them does not isolate WASM instantiation time from Go/D1 query execution.
 
 #### Reproducing locally
 
@@ -77,10 +79,11 @@ done
 #    in another terminal, wait until ready, then run:
 curl -sS -o /dev/null 'http://127.0.0.1:8787/api/search?q=pineapple&locale=en&market=SG'
 for i in $(seq 1 30); do
-  curl -sS -D - -o /dev/null -w 'rtt_ms=%{time_total}\n' \
+  curl -sS -D - -o /dev/null -w 'rtt_s=%{time_total}\n' \
     'http://127.0.0.1:8787/api/search?q=pineapple&locale=en&market=SG' \
-    | grep -iE '^(server-timing:|rtt_ms=)'
+    | grep -iE '^(server-timing:|rtt_s=)'
 done
+# Note: curl %{time_total} is in seconds (multiply by 1000 for milliseconds).
 # Cold-process measurement: restart `wrangler dev` before each single request (10 runs for /api/search, 5 for /api/health).
 # Compute nearest-rank p50/p95 in Bun/Node:
 #   const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.ceil(p * xs.length) - 1];
