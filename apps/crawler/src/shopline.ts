@@ -180,7 +180,13 @@ const extractEmbeddedProductJson = (html: string): string | null => {
   const literal = html.match(/app\.value\(\s*(['"])product\1\s*,\s*\{/);
   if (literal && literal.index !== undefined) {
     const braceStart = literal.index + literal[0].length - 1;
-    return extractBalancedJsonObject(html, braceStart);
+    const obj = extractBalancedJsonObject(html, braceStart);
+    if (!obj) return null;
+    // Require optional whitespace followed by the closing ')' of app.value(...) so truncated
+    // pages or trailing expressions are rejected rather than parsed as partial data.
+    const afterObj = html.slice(braceStart + obj.length);
+    if (!/^\s*\)/.test(afterObj)) return null;
+    return obj;
   }
   return null;
 };

@@ -54,18 +54,36 @@ describe('parseShoplineProduct', () => {
   test('parses direct object literal app.value("product", {...}) format (e.g. sugar.com.tw)', () => {
     const html = `<script>app.value('product', ${JSON.stringify(product({
       _id: 'sugar-r710',
-      title_translations: { 'zh-hant': '福祿滿堂 R710', en: 'Gift Set {R710}' },
+      title_translations: { 'zh-hant': '福祿滿堂 "R710" {禮盒}', en: 'Gift Set {R710}' },
       unlimited_quantity: true,
       quantity: 0,
       price_sale: { cents: 0 },
       price: { cents: 840 },
-    }))});</script>`;
+    }))} );</script>`;
     expect(parseShoplineProduct(html, 'https://www.sugar.com.tw/products/r710-gift-set')).toEqual({
       id: 'sugar-r710',
-      name: '福祿滿堂 R710',
+      name: '福祿滿堂 "R710" {禮盒}',
       preorder: true,
       variants: [{ id: 'sugar-r710', label: '', amount: 840, inventory: 'in_stock' }],
     });
+
+    // Reject truncated call (missing closing ')'), trailing JS expressions, and malformed literal JSON.
+    const validObj = JSON.stringify(product({ _id: 'p-trunc', quantity: 0 }));
+    expect(parseShoplineProduct(`app.value('product', ${validObj}`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', ${validObj} + extra)`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', {broken: true})`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', {"_id":"p1","title_translations":{"en":"A"}`, '')).toBeNull();
+  });
+
+  test('enforces inventory flag precedence (sold_out > unlimited/orderable > numeric quantity > unknown)', () => {
+    const soldOutBeatsUnlimited = product({ sold_out: true, unlimited_quantity: true, out_of_stock_orderable: true, quantity: 99 });
+    expect(parseShoplineProduct(productPage(soldOutBeatsUnlimited), '')?.variants[0].inventory).toBe('sold_out');
+
+    const orderableBeatsZero = product({ sold_out: false, unlimited_quantity: false, out_of_stock_orderable: true, quantity: 0 });
+    expect(parseShoplineProduct(productPage(orderableBeatsZero), '')?.variants[0].inventory).toBe('in_stock');
+
+    const unlimitedBeatsMissing = product({ sold_out: false, unlimited_quantity: true, out_of_stock_orderable: false, quantity: undefined });
+    expect(parseShoplineProduct(productPage(unlimitedBeatsMissing), '')?.variants[0].inventory).toBe('in_stock');
   });
 
   test('parses per-variant labels, prices and stock state', () => {
