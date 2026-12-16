@@ -12,6 +12,21 @@ export const MAX_PAGES_PER_SHOP = 5;
 export const MIN_DELAY_MS = 5_000;
 export const MAX_SUPPORTED_CRAWL_DELAY_MS = 60_000;
 
+export type OfferMatchSpec =
+  | { kind: 'no_variation' }
+  | { kind: 'variation_label'; label: string }
+  | { kind: 'variation_id'; id: string };
+
+// Explicit per-offer identity allowlist matching 0004_curated_brand_offers.sql (ADR 0005).
+// Offers without an explicit spec fail closed rather than guessing from local offer counts.
+export const CURATED_OFFER_SPECS: Readonly<Record<string, OfferMatchSpec>> = {
+  'vigorkobo-tea-pineapple-cake-box-official': { kind: 'variation_label', label: '單盒' },
+  'vigorkobo-tea-pineapple-cake-case-official': { kind: 'variation_label', label: '一箱♥12盒' },
+  'vigorkobo-apple-pineapple-cake-10-official': { kind: 'no_variation' },
+  'sugar-r710-gift-set-box-official': { kind: 'no_variation' },
+  'sugar-u705-gift-set-box-official': { kind: 'no_variation' },
+};
+
 export type OfferRow = {
   id: string;
   variant_id: string;
@@ -48,6 +63,7 @@ export type RefreshOptions = {
   sleep?: (ms: number) => Promise<void>;
   now?: Date;
   eligibleHosts?: ReadonlySet<string>;
+  offerSpecs?: Readonly<Record<string, OfferMatchSpec>>;
 };
 
 export function taipeiDate(now = new Date()): string {
@@ -67,33 +83,30 @@ function normalizeLabel(value: string): string {
 
 export function matchVariant(
   product: ShoplineProductResult,
-  offer: Pick<OfferRow, 'variant_id' | 'variant_name'>,
-  offersForUrlCount = 1,
+  spec: OfferMatchSpec | undefined,
 ): ShoplineVariant | null {
-  if (product.variants.length === 0) return null;
+  if (!spec || product.variants.length === 0) return null;
 
-  const byId = product.variants.find((v) => v.id === offer.variant_id);
-  if (byId) return byId;
-
-  const target = normalizeLabel(offer.variant_name);
-  if (target) {
-    const byLabel = product.variants.filter((v) => normalizeLabel(v.label) === target);
-    if (byLabel.length === 1) return byLabel[0];
+  if (spec.kind === 'no_variation') {
+    // Only match a genuine no-variation synthetic product-level variant (variations === []).
+    if (
+      product.variants.length === 1 &&
+      product.variants[0].label === '' &&
+      product.variants[0].id === product.id
+    ) {
+      return product.variants[0];
+    }
+    return null;
   }
 
-  // Auto-match ONLY when a single curated offer points to a genuine no-variation product
-  // (synthetic product-level variant whose id === product.id and label === '').
-  // Never auto-match for multi-offer URLs or real variations with missing/empty labels.
-  if (
-    offersForUrlCount === 1 &&
-    product.variants.length === 1 &&
-    product.variants[0].label === '' &&
-    product.variants[0].id === product.id
-  ) {
-    return product.variants[0];
+  if (spec.kind === 'variation_id') {
+    return product.variants.find((v) => v.id === spec.id) ?? null;
   }
 
-  return null;
+  const target = normalizeLabel(spec.label);
+  if (!target) return null;
+  const byLabel = product.variants.filter((v) => normalizeLabel(v.label) === target);
+  return byLabel.length === 1 ? byLabel[0] : null;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -142,6 +155,7 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
   const today = taipeiDate(now);
   const taipeiDayIndex = Math.floor((now.getTime() + 8 * 3600 * 1000) / 86_400_000);
   const eligibleHosts = opts.eligibleHosts ?? ELIGIBLE_HOSTS;
+  const offerSpecs = opts.offerSpecs ?? CURATED_OFFER_SPECS;
 
   const { results: rows } = await env.DB.prepare(
     `SELECT o.id, o.variant_id, v.name AS variant_name, o.merchant_id, o.outbound_link, o.amount, o.checked_on, o.hidden
@@ -320,7 +334,7 @@ export async function refreshAllowlistedOffers(env: CrawlerEnv, opts: RefreshOpt
       }
 
       for (const offer of offers) {
-        const variant = matchVariant(product, offer, offers.length);
+        const variant = matchVariant(product, offerSpecs[offer.id]);
         if (!variant) {
           skipped++;
           continue;

@@ -7,6 +7,7 @@ import {
   refreshAllowlistedOffers,
   taipeiDate,
   type CrawlerDB,
+  type OfferMatchSpec,
   type OfferRow,
 } from '../src/refresh.ts';
 import { isPathAllowed, parseRobotsTxt } from '../src/robots.ts';
@@ -130,7 +131,15 @@ describe('refreshAllowlistedOffers', () => {
 
     const summary = await refreshAllowlistedOffers(
       { DB: db },
-      { fetchImpl, sleep: async () => {}, now: new Date('2026-12-16T02:00:00Z') },
+      {
+        fetchImpl,
+        sleep: async () => {},
+        now: new Date('2026-12-16T02:00:00Z'),
+        offerSpecs: {
+          'o-box': { kind: 'variation_label', label: '單盒' },
+          'o-case': { kind: 'variation_label', label: '一箱12盒' },
+        },
+      },
     );
 
     expect(summary).toEqual({
@@ -171,6 +180,7 @@ describe('refreshAllowlistedOffers', () => {
       _id: 'prod-u',
       title_translations: { 'zh-hant': 'Unknown' },
       price: { cents: 688 },
+      variations: [],
       unlimited_quantity: false,
       out_of_stock_orderable: false,
       // quantity missing -> unknown inventory
@@ -186,7 +196,16 @@ describe('refreshAllowlistedOffers', () => {
 
     const summary = await refreshAllowlistedOffers(
       { DB: db },
-      { fetchImpl, sleep: async (ms) => { sleeps.push(ms); }, now: new Date('2026-12-16T02:00:00Z') },
+      {
+        fetchImpl,
+        sleep: async (ms) => { sleeps.push(ms); },
+        now: new Date('2026-12-16T02:00:00Z'),
+        offerSpecs: {
+          'o-404': { kind: 'no_variation' },
+          'o-bad-html': { kind: 'no_variation' },
+          'o-unknown': { kind: 'no_variation' },
+        },
+      },
     );
 
     expect(summary).toEqual({
@@ -244,9 +263,13 @@ describe('refreshAllowlistedOffers', () => {
       title_translations: { 'zh-hant': 'P' },
       price: { cents: 500 },
       quantity: 3,
+      variations: [],
       unlimited_quantity: false,
       out_of_stock_orderable: false,
     });
+    const offerSpecs: Record<string, OfferMatchSpec> = Object.fromEntries(
+      rows.map((r) => [r.id, { kind: 'no_variation' as const }]),
+    );
 
     const fetchImpl: typeof fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -260,7 +283,7 @@ describe('refreshAllowlistedOffers', () => {
     // Pick a date whose (taipeiDayIndex * 5) % 7 === 0 so a-redir is index 0
     const summary = await refreshAllowlistedOffers(
       { DB: db },
-      { fetchImpl, sleep: async () => {}, now: new Date('1970-01-01T00:00:00Z') },
+      { fetchImpl, sleep: async () => {}, now: new Date('1970-01-01T00:00:00Z'), offerSpecs },
     );
 
     expect(summary.pagesFetched).toBe(MAX_PAGES_PER_SHOP);
@@ -304,7 +327,15 @@ describe('refreshAllowlistedOffers', () => {
 
     const summary = await refreshAllowlistedOffers(
       { DB: db },
-      { fetchImpl, sleep: async () => {}, now: new Date('2026-12-16T02:00:00Z') },
+      {
+        fetchImpl,
+        sleep: async () => {},
+        now: new Date('2026-12-16T02:00:00Z'),
+        offerSpecs: {
+          'o-box': { kind: 'variation_label', label: '單盒' },
+          'o-case': { kind: 'variation_label', label: '一箱♥12盒' },
+        },
+      },
     );
 
     expect(summary.updated).toBe(1);
@@ -398,8 +429,8 @@ describe('refreshAllowlistedOffers', () => {
     ]);
   });
 
-  test('fails closed on unlabeled real variation and on missing variations for multi-offer URLs', async () => {
-    // 1. Real variation with absent fields_translations (label: '', id !== product.id) must not auto-match
+  test('fails closed on unlabeled real variation, missing/malformed variations, and single-offer variation mismatch; updates genuine single-product', async () => {
+    // 1. Real variation with absent fields_translations (label: '', id !== product.id) must not match no_variation spec
     const rows1: OfferRow[] = [makeOffer({ id: 'o-single', variant_id: 'v-curated', variant_name: '10入' })];
     const { db: db1, writes: w1 } = createFakeDb(rows1);
     const unlabeledVarHtml = makeProductHtml({
@@ -418,20 +449,17 @@ describe('refreshAllowlistedOffers', () => {
           return new Response(unlabeledVarHtml, { status: 200 });
         }) as typeof fetch,
         sleep: async () => {},
+        offerSpecs: { 'o-single': { kind: 'no_variation' } },
       },
     );
     expect(s1.updated).toBe(0);
     expect(s1.skipped).toBe(1);
     expect(w1).toEqual([]);
 
-    // 2. Multi-offer URL with missing variations array in HTML must not cross-apply product price to both offers
-    const rows2: OfferRow[] = [
-      makeOffer({ id: 'o-box', variant_id: 'v-box', variant_name: '單盒' }),
-      makeOffer({ id: 'o-case', variant_id: 'v-case', variant_name: '一箱♥12盒' }),
-    ];
-    const { db: db2, writes: w2 } = createFakeDb(rows2);
+    // 2. Single curated offer with missing/malformed variations field in HTML must fail closed
+    const { db: db2, writes: w2 } = createFakeDb(rows1);
     const missingVarsHtml = makeProductHtml({
-      _id: 'prod-multi',
+      _id: 'prod-missing-vars',
       title_translations: { 'zh-hant': '鳳梨茶酥禮盒' },
       price: { cents: 880 },
       quantity: 5,
@@ -447,11 +475,63 @@ describe('refreshAllowlistedOffers', () => {
           return new Response(missingVarsHtml, { status: 200 });
         }) as typeof fetch,
         sleep: async () => {},
+        offerSpecs: { 'o-single': { kind: 'no_variation' } },
       },
     );
     expect(s2.updated).toBe(0);
-    expect(s2.skipped).toBe(2);
+    expect(s2.skipped).toBe(1);
     expect(w2).toEqual([]);
+
+    // 3. Single curated variation_label offer must NOT match synthetic variations:[] product price
+    const { db: db3, writes: w3 } = createFakeDb(rows1);
+    const emptyVarsHtml = makeProductHtml({
+      _id: 'prod-empty-vars',
+      title_translations: { 'zh-hant': '鳳梨茶酥禮盒' },
+      price: { cents: 688 },
+      quantity: 5,
+      variations: [],
+      unlimited_quantity: false,
+      out_of_stock_orderable: false,
+    });
+    const s3 = await refreshAllowlistedOffers(
+      { DB: db3 },
+      {
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/robots.txt')) return new Response('', { status: 404 });
+          return new Response(emptyVarsHtml, { status: 200 });
+        }) as typeof fetch,
+        sleep: async () => {},
+        offerSpecs: { 'o-single': { kind: 'variation_label', label: '單盒' } },
+      },
+    );
+    expect(s3.updated).toBe(0);
+    expect(s3.skipped).toBe(1);
+    expect(w3).toEqual([]);
+
+    // 4. Genuine single-product page (explicit variations:[]) with explicit no_variation spec updates cleanly
+    const { db: db4, writes: w4 } = createFakeDb(rows1);
+    const s4 = await refreshAllowlistedOffers(
+      { DB: db4 },
+      {
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.endsWith('/robots.txt')) return new Response('', { status: 404 });
+          return new Response(emptyVarsHtml, { status: 200 });
+        }) as typeof fetch,
+        sleep: async () => {},
+        now: new Date('2026-12-16T02:00:00Z'),
+        offerSpecs: { 'o-single': { kind: 'no_variation' } },
+      },
+    );
+    expect(s4.updated).toBe(1);
+    expect(s4.skipped).toBe(0);
+    expect(w4).toEqual([
+      {
+        sql: 'UPDATE offers SET amount = ?, checked_on = ?, hidden = 0 WHERE id = ?',
+        values: [688, '2026-12-16', 'o-single'],
+      },
+    ]);
   });
 
   test('counts thrown fetches against quota/pacing and rotates across days even when earlier URLs keep failing', async () => {
