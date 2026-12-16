@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -173,6 +177,127 @@ func TestBuildSearchQuerySQL(t *testing.T) {
 	if !strings.Contains(selectCols, "AS exact") || !strings.Contains(selectCols, "AS direct") {
 		t.Fatalf("expected exact and direct ranking columns: %s", selectCols)
 	}
+	if strings.Contains(sqlStr, "platform_operated") {
+		t.Fatalf("search query must not filter platform_operated: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "o.hidden=0") {
+		t.Fatalf("search query must exclude hidden offers: %s", sqlStr)
+	}
+}
+
+func TestBuildOffersQuerySQL(t *testing.T) {
+	db := bun.NewDB(nil, sqlitedialect.New())
+	var offers []offerModel
+	sqlStr := buildOffersQuery(db, &offers, []string{"v1", "v2"}).String()
+	if strings.Contains(sqlStr, "platform_operated") {
+		t.Fatalf("offers query must not filter platform_operated: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "LEFT JOIN platforms AS pl ON pl.id=m.platform_id") {
+		t.Fatalf("offers query must LEFT JOIN platforms: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "o.hidden = 0") {
+		t.Fatalf("offers query must exclude hidden offers: %s", sqlStr)
+	}
+}
+
+type stubQueryResult struct {
+	cols []string
+	rows [][]driver.Value
+}
+
+type stubRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+type stubConn struct {
+	results []stubQueryResult
+	idx     int
+}
+
+func (c *stubConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (c *stubConn) Close() error                        { return nil }
+func (c *stubConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (c *stubConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+	res := c.results[c.idx]
+	c.idx++
+	return &stubRows{cols: res.cols, rows: res.rows}, nil
+}
+
+type stubConnector struct{ results []stubQueryResult }
+
+func (c stubConnector) Connect(context.Context) (driver.Conn, error) {
+	return &stubConn{results: c.results}, nil
+}
+func (c stubConnector) Driver() driver.Driver { return nil }
+
+func TestSearchDirectShopNullablePlatform(t *testing.T) {
+	sqlDB := sql.OpenDB(stubConnector{results: []stubQueryResult{
+		{
+			cols: []string{"id", "brand", "name", "model", "variant_id", "variant_name", "exact", "direct"},
+			rows: [][]driver.Value{
+				{"p1", "Sugar & Spice", "法式牛軋糖", "", "v1", "400g", int64(0), int64(0)},
+			},
+		},
+		{
+			cols: []string{"product_id", "locale", "alias"},
+			rows: [][]driver.Value{
+				{"p1", "zh-TW", "法式牛軋糖"},
+			},
+		},
+		{
+			cols: []string{"id", "variant_id", "outbound_link", "amount", "checked_on", "merchant_id", "merchant_name", "platform_id", "platform_name"},
+			rows: [][]driver.Value{
+				{"o1", "v1", "https://www.sugar.com.tw/products/nougat", int64(420), "2026-12-15", "m-brand", "糖村官方網站", nil, nil},
+				{"o2", "v1", "https://example.com/o2", int64(450), "2026-12-15", "m-legacy", "Example Mall", "pf1", "Example Mall"},
+			},
+		},
+	}})
+	defer sqlDB.Close()
+
+	svc := newSearchService(bun.NewDB(sqlDB, sqlitedialect.New()))
+	mux := http.NewServeMux()
+	handler := api.HandlerWithOptions(svc, api.StdHTTPServerOptions{BaseRouter: mux})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/search?q=nougat&locale=en&market=SG", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var raw struct {
+		Results []struct {
+			Offers []struct {
+				ID       string          `json:"id"`
+				Merchant json.RawMessage `json:"merchant"`
+			} `json:"offers"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	if len(raw.Results) != 1 || len(raw.Results[0].Offers) != 2 {
+		t.Fatalf("unexpected results: %s", rec.Body.String())
+	}
+	if strings.Contains(string(raw.Results[0].Offers[0].Merchant), `"platform"`) {
+		t.Fatalf("brand direct-shop merchant must omit platform: %s", raw.Results[0].Offers[0].Merchant)
+	}
+	if !strings.Contains(string(raw.Results[0].Offers[1].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
+		t.Fatalf("legacy platform merchant must keep platform: %s", raw.Results[0].Offers[1].Merchant)
+	}
 }
 
 func TestSearchProductsAPI(t *testing.T) {
@@ -272,7 +397,7 @@ func TestSearchProductsAPI(t *testing.T) {
 				Offers: []api.Offer{{
 					Id:           row.ID + "-o1",
 					OutboundLink: "https://example.com/" + row.ID,
-					Merchant:     api.Merchant{Id: "m1", Name: p.brand, Platform: api.Platform{Id: "pf1", Name: "Official"}},
+					Merchant:     api.Merchant{Id: "m1", Name: p.brand},
 				}},
 			})
 		}

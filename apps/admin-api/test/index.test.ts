@@ -6,6 +6,8 @@ import workerEntry from '../src/index.ts';
 const worker = workerEntry as unknown as { fetch(request: Request, env: unknown): Promise<Response> };
 
 const schema = readFileSync(new URL('../../search-api/migrations/0001_product_index.sql', import.meta.url), 'utf8');
+const brandMigration = readFileSync(new URL('../../search-api/migrations/0003_brand_direct_shops.sql', import.meta.url), 'utf8');
+const fixtureSql = readFileSync(new URL('../../search-api/testdata/fixture.sql', import.meta.url), 'utf8');
 const fingerprint = 'ab'.repeat(32);
 const cert = { certPresented: '1', certVerified: 'SUCCESS', certRevoked: '0', certFingerprintSHA256: fingerprint.toUpperCase() };
 const migration = { migrations: [{ version: 1, name: 'product_index', sql: schema }] };
@@ -150,6 +152,68 @@ test('invalid migration payloads do not write anything', async () => {
     assert.equal((await worker.fetch(request('/migrate', body), env)).status, 400);
   }
   assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM sqlite_master'), 0);
+  sqlite.close();
+});
+
+test('0003_brand_direct_shops allows nullable platform_id and hides offers cleanly', async () => {
+  const { env, sqlite } = database();
+  const setup = await worker.fetch(request('/migrate', {
+    migrations: [
+      { version: 1, name: 'product_index', sql: schema },
+      { version: 2, name: 'fixture_seed', sql: fixtureSql },
+      { version: 3, name: 'brand_direct_shops', sql: brandMigration },
+    ],
+  }), env);
+  assert.equal(setup.status, 200);
+  assert.deepEqual(await setup.json(), { applied: [1, 2, 3] });
+  assert.deepEqual(sqlite.query('PRAGMA foreign_key_check').all(), []);
+
+  // Existing offers default to hidden = 0.
+  assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM offers WHERE hidden = 0'), 4);
+
+  // Brand direct-shop Merchant with platform_id IS NULL and visible + hidden Offers.
+  sqlite.exec(`
+    INSERT INTO merchants (id, name, platform_id, platform_operated) VALUES ('m-brand', 'Brand Official Shop', NULL, 0);
+    INSERT INTO products (id, brand, name, model, category) VALUES ('p-hidden-only', 'Hidden Brand', '鳳梨酥隱藏款', '', 'food');
+    INSERT INTO variants (id, product_id, name) VALUES ('v-hidden-only', 'p-hidden-only', '6 入');
+    INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+      ('o-brand-visible', 'v1', 'm-brand', 'https://brand.example/p1', 420, '2026-12-15', 0),
+      ('o-brand-hidden', 'v1', 'm-brand', 'https://brand.example/p1-old', 390, '2026-12-10', 1),
+      ('o-only-hidden', 'v-hidden-only', 'm-brand', 'https://brand.example/hidden', 500, '2026-12-15', 1);
+  `);
+
+  assert.throws(() => {
+    sqlite.exec("INSERT INTO offers (id, variant_id, merchant_id, outbound_link, hidden) VALUES ('o-bad', 'v1', 'm-brand', 'https://brand.example/bad', 2)");
+  });
+
+  // Search query: hidden-only product is excluded; brand direct-shop product is included.
+  const variants = sqlite.query(`
+    SELECT p.id, v.id AS variant_id
+    FROM products AS p
+    JOIN variants AS v ON v.product_id = p.id
+    JOIN offers AS o ON o.variant_id = v.id AND o.hidden = 0
+    JOIN merchants AS m ON m.id = o.merchant_id
+    WHERE instr(lower(p.name), lower('鳳梨酥')) > 0
+    GROUP BY p.id, v.id
+    ORDER BY v.id ASC
+  `).all() as { id: string; variant_id: string }[];
+  assert.deepEqual(variants.map((r) => r.variant_id), ['v1', 'v2', 'v3']);
+
+  // Offers query: LEFT JOIN platforms returns NULL platform for brand direct-shop and excludes hidden offers.
+  const offers = sqlite.query(`
+    SELECT o.id, m.id AS merchant_id, m.name AS merchant_name, pl.id AS platform_id, pl.name AS platform_name
+    FROM offers AS o
+    JOIN merchants AS m ON m.id = o.merchant_id
+    LEFT JOIN platforms AS pl ON pl.id = m.platform_id
+    WHERE o.variant_id = 'v1' AND o.hidden = 0
+    ORDER BY o.id ASC
+  `).all() as { id: string; merchant_id: string; merchant_name: string; platform_id: string | null; platform_name: string | null }[];
+  assert.deepEqual(offers, [
+    { id: 'o-brand-visible', merchant_id: 'm-brand', merchant_name: 'Brand Official Shop', platform_id: null, platform_name: null },
+    { id: 'o1', merchant_id: 'm1', merchant_name: 'Example Mall', platform_id: 'pf1', platform_name: 'Example Mall' },
+    { id: 'o3', merchant_id: 'm2', merchant_name: 'Third Party Shop', platform_id: 'pf1', platform_name: 'Example Mall' },
+  ]);
+
   sqlite.close();
 });
 

@@ -25,14 +25,14 @@ check /privacy          200 '<title>Privacy Notice'    "$base/privacy"
 check /robots.txt       200 '^User-agent:'             "$base/robots.txt"
 check /llms.txt         200 '^# TaiwanHaul'            "$base/llms.txt"
 check font              200 '^wOF2'                    "$base/assets/fonts/TwemojiCountryFlags.woff2"
-# Search: parse the JSON; an empty results array is valid (no match, or no collected data).
+# Search: parse the JSON and require at least one result so an empty or misconfigured index fails smoke.
 meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/search?q=pineapple%20cake&locale=en&market=SG") || meta=curl-error
 type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
 if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
-  && jq -se 'length == 1 and (.[0].results | type == "array")' "$body" >/dev/null 2>&1; then
+  && jq -se 'length == 1 and (.[0].results | type == "array" and length > 0)' "$body" >/dev/null 2>&1; then
   echo "ok   /api/search"
 else
-  echo "FAIL /api/search: got $meta, want 200 application/json with one JSON document holding a results array"
+  echo "FAIL /api/search: got $meta, want 200 application/json with one JSON document holding a non-empty results array"
   fail=1
 fi
 check /api/contact      400 '"error":"validation"'     -X POST -H 'Content-Type: application/json' -H "Origin: $base" -d '{}' "$base/api/contact"

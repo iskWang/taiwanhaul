@@ -40,3 +40,9 @@ test('product card hides a Local Estimate whose currency is not the current mark
   assert.match(html, /NT\$500/);
   assert.doesNotMatch(html, /≈|SGD/);
 });
+
+test('product card renders a brand direct-shop Offer with no Platform', () => {
+  const html = render(offer({ merchant: { id: 'm-brand', name: 'Brand Official Shop' } }));
+  assert.match(html, /Brand Official Shop/);
+  assert.match(html, /NT\$500/);
+});

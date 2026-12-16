@@ -100,15 +100,16 @@ components:
           description: Asia/Taipei date when this Price was last checked, or null when unknown.
     Merchant:
       type: object
-      required: [id, name, platform]
+      required: [id, name]
       properties:
         id:
           type: string
         name:
           type: string
-          description: Merchant that sells the Offer; may be the Platform itself.
+          description: Merchant that sells the Offer.
         platform:
           $ref: '#/components/schemas/Platform'
+          description: Optional Platform for legacy Offers; omitted for brand direct-shop Merchants.
     Platform:
       type: object
       required: [id, name]
