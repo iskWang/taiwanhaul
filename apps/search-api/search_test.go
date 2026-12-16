@@ -1,10 +1,13 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +15,7 @@ import (
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/sqlitedialect"
+	_ "modernc.org/sqlite"
 )
 
 func TestValidateQuery(t *testing.T) {
@@ -173,6 +177,151 @@ func TestBuildSearchQuerySQL(t *testing.T) {
 	if !strings.Contains(selectCols, "AS exact") || !strings.Contains(selectCols, "AS direct") {
 		t.Fatalf("expected exact and direct ranking columns: %s", selectCols)
 	}
+	if strings.Contains(sqlStr, "platform_operated") {
+		t.Fatalf("search query must not filter platform_operated: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "o.hidden=0") {
+		t.Fatalf("search query must exclude hidden offers: %s", sqlStr)
+	}
+}
+
+func TestBuildOffersQuerySQL(t *testing.T) {
+	db := bun.NewDB(nil, sqlitedialect.New())
+	var offers []offerModel
+	sqlStr := buildOffersQuery(db, &offers, []string{"v1", "v2"}).String()
+	if strings.Contains(sqlStr, "platform_operated") {
+		t.Fatalf("offers query must not filter platform_operated: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "LEFT JOIN platforms AS pl ON pl.id=m.platform_id") {
+		t.Fatalf("offers query must LEFT JOIN platforms: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "o.hidden = 0") {
+		t.Fatalf("offers query must exclude hidden offers: %s", sqlStr)
+	}
+}
+
+func TestSearchSQLiteIntegration(t *testing.T) {
+	sqlDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+
+	if _, err := sqlDB.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		t.Fatalf("enable foreign_keys: %v", err)
+	}
+	for _, rel := range []string{
+		filepath.Join("migrations", "0001_product_index.sql"),
+		filepath.Join("migrations", "0002_fx_rates.sql"),
+		filepath.Join("testdata", "fixture.sql"),
+		filepath.Join("migrations", "0003_brand_direct_shops.sql"),
+	} {
+		rawSQL, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatalf("begin tx for %s: %v", rel, err)
+		}
+		if _, err := tx.Exec(string(rawSQL)); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("exec %s: %v", rel, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit %s: %v", rel, err)
+		}
+	}
+
+	fkRows, err := sqlDB.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("foreign_key_check: %v", err)
+	}
+	defer fkRows.Close()
+	if fkRows.Next() {
+		t.Fatalf("unexpected foreign key violation after migrations")
+	}
+
+	// Add brand direct-shop Merchant (platform_id IS NULL), visible & hidden Offers,
+	// and a Product whose only Offer is hidden.
+	if _, err := sqlDB.Exec(`
+		INSERT INTO merchants (id, name, platform_id, platform_operated)
+		VALUES ('m-brand', 'Brand Official Shop', NULL, 0);
+		INSERT INTO products (id, brand, name, model, category)
+		VALUES ('p-hidden-only', 'Hidden Brand', '鳳梨酥隱藏款', '', 'food');
+		INSERT INTO variants (id, product_id, name)
+		VALUES ('v-hidden-only', 'p-hidden-only', '6 入');
+		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+			('o-brand-visible', 'v1', 'm-brand', 'https://brand.example/p1', 420, '2026-12-15', 0),
+			('o-brand-hidden', 'v1', 'm-brand', 'https://brand.example/p1-old', 390, '2026-12-10', 1),
+			('o-only-hidden', 'v-hidden-only', 'm-brand', 'https://brand.example/hidden', 500, '2026-12-15', 1);
+	`); err != nil {
+		t.Fatalf("seed brand direct-shop data: %v", err)
+	}
+
+	svc := newSearchService(bun.NewDB(sqlDB, sqlitedialect.New()))
+	mux := http.NewServeMux()
+	handler := api.HandlerWithOptions(svc, api.StdHTTPServerOptions{BaseRouter: mux})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/search?q="+url.QueryEscape("鳳梨酥")+"&locale=zh-TW&market=SG", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var raw struct {
+		Results []struct {
+			ID      string `json:"id"`
+			Variant struct {
+				ID string `json:"id"`
+			} `json:"variant"`
+			Offers []struct {
+				ID       string          `json:"id"`
+				Merchant json.RawMessage `json:"merchant"`
+			} `json:"offers"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+
+	var variantIDs []string
+	var v1Offers []struct {
+		ID       string          `json:"id"`
+		Merchant json.RawMessage `json:"merchant"`
+	}
+	for _, r := range raw.Results {
+		variantIDs = append(variantIDs, r.Variant.ID)
+		if r.ID == "p-hidden-only" {
+			t.Fatalf("hidden-only product must be excluded from search results: %s", rec.Body.String())
+		}
+		if r.Variant.ID == "v1" {
+			v1Offers = r.Offers
+		}
+	}
+	if !reflect.DeepEqual(variantIDs, []string{"v1", "v2", "v3"}) {
+		t.Fatalf("variantIDs=%v, want [v1 v2 v3]", variantIDs)
+	}
+	if len(v1Offers) != 3 {
+		t.Fatalf("v1 offers count=%d, want 3 (o-brand-visible, o1, o3; o-brand-hidden excluded): %+v", len(v1Offers), v1Offers)
+	}
+	if v1Offers[0].ID != "o-brand-visible" {
+		t.Fatalf("first v1 offer=%s, want o-brand-visible", v1Offers[0].ID)
+	}
+	if strings.Contains(string(v1Offers[0].Merchant), `"platform"`) {
+		t.Fatalf("brand direct-shop merchant must omit platform: %s", v1Offers[0].Merchant)
+	}
+	if !strings.Contains(string(v1Offers[0].Merchant), `"name":"Brand Official Shop"`) {
+		t.Fatalf("unexpected brand direct-shop merchant: %s", v1Offers[0].Merchant)
+	}
+	if v1Offers[1].ID != "o1" || !strings.Contains(string(v1Offers[1].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
+		t.Fatalf("legacy platform offer o1 mismatch: %+v %s", v1Offers[1].ID, v1Offers[1].Merchant)
+	}
+	if v1Offers[2].ID != "o3" || !strings.Contains(string(v1Offers[2].Merchant), `"platform":{"id":"pf1","name":"Example Mall"}`) {
+		t.Fatalf("visible legacy offer o3 mismatch: %+v %s", v1Offers[2].ID, v1Offers[2].Merchant)
+	}
 }
 
 func TestSearchProductsAPI(t *testing.T) {
@@ -272,7 +421,7 @@ func TestSearchProductsAPI(t *testing.T) {
 				Offers: []api.Offer{{
 					Id:           row.ID + "-o1",
 					OutboundLink: "https://example.com/" + row.ID,
-					Merchant:     api.Merchant{Id: "m1", Name: p.brand, Platform: api.Platform{Id: "pf1", Name: "Official"}},
+					Merchant:     api.Merchant{Id: "m1", Name: p.brand},
 				}},
 			})
 		}

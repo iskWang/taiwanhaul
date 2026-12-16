@@ -12,9 +12,18 @@ on:
         type: choice
         options: [staging, production]
       version_id:
-        description: Worker version ID (empty = the version deployed before the current one)
+        description: Worker version ID (required when legacy_pre_health=true; empty = previous version otherwise)
         type: string
         required: false
+      expected_sha:
+        description: Full 40-char git commit SHA expected after rollback (required unless legacy_pre_health=true)
+        type: string
+        required: false
+      legacy_pre_health:
+        description: Set true ONLY when rolling back to a pre-#70 Worker without /api/health (verifies version_id via Cloudflare deployments, skips /api/health SHA check)
+        type: boolean
+        required: false
+        default: false
       reason:
         description: Why
         type: string
@@ -35,10 +44,24 @@ jobs:
       - name: Validate inputs
         env:
           VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          LEGACY_PRE_HEALTH: ${{ inputs.legacy_pre_health }}
           REASON: ${{ inputs.reason }}
         run: |
           if [ -n "$VERSION_ID" ] && ! [[ "$VERSION_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             echo "version_id must be a Worker version UUID"; exit 1
+          fi
+          if [ "$LEGACY_PRE_HEALTH" = "true" ]; then
+            if [ -z "$VERSION_ID" ]; then
+              echo "version_id is required when legacy_pre_health=true so Cloudflare deployment state can be verified"; exit 1
+            fi
+            if [ -n "$EXPECTED_SHA" ]; then
+              echo "expected_sha must be empty when legacy_pre_health=true (pre-#70 Workers do not expose /api/health SHA)"; exit 1
+            fi
+          else
+            if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "expected_sha must be a 40-character lowercase hex git SHA"; exit 1
+            fi
           fi
           if ! [[ "$REASON" =~ ^[A-Za-z0-9\ ._:#-]{1,100}$ ]]; then
             echo "reason: 1-100 chars of letters, digits, spaces, . _ : # -"; exit 1
@@ -55,4 +78,27 @@ jobs:
             ${{ inputs.target == 'staging' && '--env staging' || '' }}
             --message "${{ inputs.reason }}" --yes
           workingDirectory: apps/web
-      - run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }}
+      - name: Verify legacy rollback deployment version
+        if: ${{ inputs.legacy_pre_health }}
+        working-directory: apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET_ENV: ${{ inputs.target }}
+          WANT_VERSION_ID: ${{ inputs.version_id }}
+        run: |
+          ENV_FLAG=""
+          if [ "$TARGET_ENV" = "staging" ]; then ENV_FLAG="--env staging"; fi
+          # Verify ONLY the latest active Cloudflare deployment block matches (100%) version_id (SHA is not exposed by pre-#70 Workers).
+          OUT=$(bunx wrangler deployments list $ENV_FLAG)
+          LATEST=$(printf '%s\n' "$OUT" | awk '/^Created:/{block=$0; next} {block=block "\n" $0} END{print block}')
+          printf '%s\n' "$LATEST"
+          printf '%s\n' "$LATEST" | grep -Fq "(100%) $WANT_VERSION_ID" || {
+            echo "FAIL: latest deployment block does not show (100%) $WANT_VERSION_ID" >&2
+            exit 1
+          }
+      - env:
+          SMOKE_REQUIRE_NONEMPTY: "0"
+          SMOKE_SKIP_HEALTH: ${{ inputs.legacy_pre_health && '1' || '0' }}
+          EXPECTED_SHA: ${{ inputs.legacy_pre_health && '' || inputs.expected_sha }}
+        run: scripts/smoke.sh ${{ inputs.target == 'staging' && 'https://taiwanhaul-staging.iskwang.workers.dev' || 'https://taiwanhaul.com' }} "$EXPECTED_SHA"

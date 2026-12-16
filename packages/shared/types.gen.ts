@@ -59,9 +59,10 @@ export interface components {
         };
         Merchant: {
             id: string;
-            /** @description Merchant that sells the Offer; may be the Platform itself. */
+            /** @description Merchant that sells the Offer. */
             name: string;
-            platform: components["schemas"]["Platform"];
+            /** @description Optional Platform for legacy Offers; omitted for brand direct-shop Merchants. */
+            platform?: components["schemas"]["Platform"];
         };
         Platform: {
             id: string;

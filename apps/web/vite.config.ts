@@ -1,6 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+
+function resolveGitSha(): string {
+  const fromEnv = process.env.GITHUB_SHA?.trim()
+  if (fromEnv) return fromEnv
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() || 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
 import { cloudflare } from '@cloudflare/vite-plugin'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
@@ -51,6 +62,7 @@ if (process.env.VITE_API_DOCS === '1') plugins.push(swaggerDocsPlugin())
 
 export default defineConfig({
   plugins,
+  define: { __GIT_SHA__: JSON.stringify(resolveGitSha()) },
   resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } },
   environments: { client: { build: { rollupOptions: { input: ['index.html', 'privacy.html', 'terms.html'] } } } },
 })

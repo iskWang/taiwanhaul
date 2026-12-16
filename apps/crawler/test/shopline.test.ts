@@ -47,8 +47,43 @@ describe('parseShoplineProduct', () => {
   test('parses product-level data and picks sale price', () => {
     expect(parseShoplineProduct(productPage(product()), 'https://shop.example.tw/p')).toEqual({
       id: 'p1', name: '鳳梨酥', preorder: true,
-      variants: [{ id: 'p1', label: '', amount: 150, soldOut: false }],
+      variants: [{ id: 'p1', label: '', amount: 150, inventory: 'in_stock' }],
     });
+  });
+
+  test('parses direct object literal app.value("product", {...}) format (e.g. sugar.com.tw)', () => {
+    const html = `<script>app.value('product', ${JSON.stringify(product({
+      _id: 'sugar-r710',
+      title_translations: { 'zh-hant': '福祿滿堂 "R710" {禮盒}', en: 'Gift Set {R710}' },
+      unlimited_quantity: true,
+      quantity: 0,
+      price_sale: { cents: 0 },
+      price: { cents: 840 },
+    }))} );</script>`;
+    expect(parseShoplineProduct(html, 'https://www.sugar.com.tw/products/r710-gift-set')).toEqual({
+      id: 'sugar-r710',
+      name: '福祿滿堂 "R710" {禮盒}',
+      preorder: true,
+      variants: [{ id: 'sugar-r710', label: '', amount: 840, inventory: 'in_stock' }],
+    });
+
+    // Reject truncated call (missing closing ')'), trailing JS expressions, and malformed literal JSON.
+    const validObj = JSON.stringify(product({ _id: 'p-trunc', quantity: 0 }));
+    expect(parseShoplineProduct(`app.value('product', ${validObj}`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', ${validObj} + extra)`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', {broken: true})`, '')).toBeNull();
+    expect(parseShoplineProduct(`app.value('product', {"_id":"p1","title_translations":{"en":"A"}`, '')).toBeNull();
+  });
+
+  test('enforces inventory flag precedence (sold_out > unlimited/orderable > numeric quantity > unknown)', () => {
+    const soldOutBeatsUnlimited = product({ sold_out: true, unlimited_quantity: true, out_of_stock_orderable: true, quantity: 99 });
+    expect(parseShoplineProduct(productPage(soldOutBeatsUnlimited), '')?.variants[0].inventory).toBe('sold_out');
+
+    const orderableBeatsZero = product({ sold_out: false, unlimited_quantity: false, out_of_stock_orderable: true, quantity: 0 });
+    expect(parseShoplineProduct(productPage(orderableBeatsZero), '')?.variants[0].inventory).toBe('in_stock');
+
+    const unlimitedBeatsMissing = product({ sold_out: false, unlimited_quantity: true, out_of_stock_orderable: false, quantity: undefined });
+    expect(parseShoplineProduct(productPage(unlimitedBeatsMissing), '')?.variants[0].inventory).toBe('in_stock');
   });
 
   test('parses per-variant labels, prices and stock state', () => {
@@ -61,8 +96,8 @@ describe('parseShoplineProduct', () => {
       out_of_stock_orderable: false,
     });
     expect(parseShoplineProduct(productPage(data), '')?.variants).toEqual([
-      { id: 'v1', label: '大盒 / 12 入', amount: 240, soldOut: true },
-      { id: 'v2', label: '', amount: 100, soldOut: false },
+      { id: 'v1', label: '大盒 / 12 入', amount: 240, inventory: 'sold_out' },
+      { id: 'v2', label: '', amount: 100, inventory: 'in_stock' },
     ]);
   });
 
@@ -75,7 +110,7 @@ describe('parseShoplineProduct', () => {
     });
     expect(parseShoplineProduct(productPage(data), '')).toEqual({
       id: 'p1', name: 'Cake', preorder: true,
-      variants: [{ id: 'v1', label: '', amount: null, soldOut: true }],
+      variants: [{ id: 'v1', label: '', amount: null, inventory: 'sold_out' }],
     });
   });
 
@@ -114,14 +149,14 @@ describe('parseShoplineProduct', () => {
     expect(parseShoplineProduct(productPage(unsafe), '')?.variants[0].amount).toBeNull();
   });
 
-  test('preserves JavaScript coercion for stock quantities and prices', () => {
-    for (const quantity of ['0', null]) {
-      const data = product({ quantity });
-      expect(parseShoplineProduct(productPage(data), '')?.variants[0].soldOut).toBe(true);
+  test('distinguishes unknown/unparseable inventory from confirmed sold-out', () => {
+    for (const quantity of ['0', null, undefined, 'in-stock']) {
+      const data = product({ quantity, unlimited_quantity: false, out_of_stock_orderable: false, sold_out: false });
+      expect(parseShoplineProduct(productPage(data), '')?.variants[0].inventory).toBe('unknown');
     }
-    // Product Spec rule 20: hide Offers when stock status cannot be read.
-    const missingStock = product({ quantity: undefined, unlimited_quantity: false, out_of_stock_orderable: false });
-    expect(parseShoplineProduct(productPage(missingStock), '')?.variants[0].soldOut).toBe(true);
+    const zeroStock = product({ quantity: 0, unlimited_quantity: false, out_of_stock_orderable: false, sold_out: false });
+    expect(parseShoplineProduct(productPage(zeroStock), '')?.variants[0].inventory).toBe('sold_out');
+
     const stringPrices = product({
       price_sale: { cents: '150' },
       price: { cents: 200 },

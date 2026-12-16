@@ -36,8 +36,8 @@ type offerModel struct {
 	CheckedOn     *string `bun:"checked_on"`
 	MerchantID    string  `bun:"merchant_id"`
 	MerchantName  string  `bun:"merchant_name"`
-	PlatformID    string  `bun:"platform_id"`
-	PlatformName  string  `bun:"platform_name"`
+	PlatformID    *string `bun:"platform_id"`
+	PlatformName  *string `bun:"platform_name"`
 }
 
 func mustReadAsset(path string) string {
@@ -91,8 +91,8 @@ func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.Sel
 	searchTerms := buildSearchTerms(q, normalized, terms)
 	query := db.NewSelect().Model((*searchRow)(nil)).
 		Join("JOIN variants AS v ON v.product_id=p.id").
-		Join("JOIN offers AS o ON o.variant_id=v.id").
-		Join("JOIN merchants AS m ON m.id=o.merchant_id AND m.platform_operated=1").
+		Join("JOIN offers AS o ON o.variant_id=v.id AND o.hidden=0").
+		Join("JOIN merchants AS m ON m.id=o.merchant_id").
 		Join("LEFT JOIN aliases AS a ON a.product_id=p.id").
 		ColumnExpr("p.id,p.brand,p.name,p.model,v.id AS variant_id,v.name AS variant_name")
 	if normalized != "" && normalized != q {
@@ -165,16 +165,15 @@ func (s searchService) search(r *http.Request, q, normalized string, terms []str
 		}
 	}
 	var offers []offerModel
-	err = s.db.NewSelect().Model(&offers).
-		Join("JOIN merchants AS m ON m.id=o.merchant_id AND m.platform_operated=1").
-		Join("JOIN platforms AS pl ON pl.id=m.platform_id").
-		ColumnExpr("o.id,o.variant_id,o.outbound_link,o.amount,o.checked_on,m.id AS merchant_id,m.name AS merchant_name,pl.id AS platform_id,pl.name AS platform_name").
-		Where("o.variant_id IN (?)", bun.In(variantIDs)).OrderExpr("o.id ASC").Scan(r.Context())
-	if err != nil {
+	if err := buildOffersQuery(s.db, &offers, variantIDs).Scan(r.Context()); err != nil {
 		return nil, nil, err
 	}
 	byVariant := make(map[string][]api.Offer, len(variantIDs))
 	for _, o := range offers {
+		var platform *api.Platform
+		if o.PlatformID != nil && o.PlatformName != nil {
+			platform = &api.Platform{Id: *o.PlatformID, Name: *o.PlatformName}
+		}
 		byVariant[o.VariantID] = append(byVariant[o.VariantID], api.Offer{
 			Id:           o.ID,
 			OutboundLink: o.OutboundLink,
@@ -183,14 +182,26 @@ func (s searchService) search(r *http.Request, q, normalized string, terms []str
 			Merchant: api.Merchant{
 				Id:       o.MerchantID,
 				Name:     o.MerchantName,
-				Platform: api.Platform{Id: o.PlatformID, Name: o.PlatformName},
+				Platform: platform,
 			},
 		})
 	}
 	for i := range results {
-		results[i].Offers = byVariant[results[i].Variant.Id]
+		if variantOffers := byVariant[results[i].Variant.Id]; variantOffers != nil {
+			results[i].Offers = variantOffers
+		}
 	}
 	return results, aliases, nil
+}
+
+func buildOffersQuery(db *bun.DB, offers *[]offerModel, variantIDs []string) *bun.SelectQuery {
+	return db.NewSelect().Model(offers).
+		Join("JOIN merchants AS m ON m.id=o.merchant_id").
+		Join("LEFT JOIN platforms AS pl ON pl.id=m.platform_id").
+		ColumnExpr("o.id,o.variant_id,o.outbound_link,o.amount,o.checked_on,m.id AS merchant_id,m.name AS merchant_name,pl.id AS platform_id,pl.name AS platform_name").
+		Where("o.variant_id IN (?)", bun.In(variantIDs)).
+		Where("o.hidden = 0").
+		OrderExpr("o.id ASC")
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

@@ -6,6 +6,8 @@ import workerEntry from '../src/index.ts';
 const worker = workerEntry as unknown as { fetch(request: Request, env: unknown): Promise<Response> };
 
 const schema = readFileSync(new URL('../../search-api/migrations/0001_product_index.sql', import.meta.url), 'utf8');
+const brandMigration = readFileSync(new URL('../../search-api/migrations/0003_brand_direct_shops.sql', import.meta.url), 'utf8');
+const fixtureSql = readFileSync(new URL('../../search-api/testdata/fixture.sql', import.meta.url), 'utf8');
 const fingerprint = 'ab'.repeat(32);
 const cert = { certPresented: '1', certVerified: 'SUCCESS', certRevoked: '0', certFingerprintSHA256: fingerprint.toUpperCase() };
 const migration = { migrations: [{ version: 1, name: 'product_index', sql: schema }] };
@@ -150,6 +152,44 @@ test('invalid migration payloads do not write anything', async () => {
     assert.equal((await worker.fetch(request('/migrate', body), env)).status, 400);
   }
   assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM sqlite_master'), 0);
+  sqlite.close();
+});
+
+test('0003_brand_direct_shops allows nullable platform_id and hides offers cleanly', async () => {
+  const { env, sqlite } = database();
+  const setup = await worker.fetch(request('/migrate', {
+    migrations: [
+      { version: 1, name: 'product_index', sql: schema },
+      { version: 2, name: 'fixture_seed', sql: fixtureSql },
+      { version: 3, name: 'brand_direct_shops', sql: brandMigration },
+    ],
+  }), env);
+  assert.equal(setup.status, 200);
+  assert.deepEqual(await setup.json(), { applied: [1, 2, 3] });
+  assert.deepEqual(sqlite.query('PRAGMA foreign_key_check').all(), []);
+
+  // Existing offers default to hidden = 0.
+  assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM offers WHERE hidden = 0'), 4);
+
+  // Brand direct-shop Merchant with platform_id IS NULL and visible + hidden Offers.
+  sqlite.exec(`
+    INSERT INTO merchants (id, name, platform_id, platform_operated) VALUES ('m-brand', 'Brand Official Shop', NULL, 0);
+    INSERT INTO products (id, brand, name, model, category) VALUES ('p-hidden-only', 'Hidden Brand', '鳳梨酥隱藏款', '', 'food');
+    INSERT INTO variants (id, product_id, name) VALUES ('v-hidden-only', 'p-hidden-only', '6 入');
+    INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+      ('o-brand-visible', 'v1', 'm-brand', 'https://brand.example/p1', 420, '2026-12-15', 0),
+      ('o-brand-hidden', 'v1', 'm-brand', 'https://brand.example/p1-old', 390, '2026-12-10', 1),
+      ('o-only-hidden', 'v-hidden-only', 'm-brand', 'https://brand.example/hidden', 500, '2026-12-15', 1);
+  `);
+
+  assert.throws(() => {
+    sqlite.exec("INSERT INTO offers (id, variant_id, merchant_id, outbound_link, hidden) VALUES ('o-bad', 'v1', 'm-brand', 'https://brand.example/bad', 2)");
+  });
+
+  assert.equal(count(sqlite, "SELECT COUNT(*) n FROM merchants WHERE id = 'm-brand' AND platform_id IS NULL"), 1);
+  assert.equal(count(sqlite, 'SELECT COUNT(*) n FROM offers WHERE hidden = 1'), 2);
+  assert.deepEqual(sqlite.query('PRAGMA foreign_key_check').all(), []);
+
   sqlite.close();
 });
 
