@@ -74,9 +74,10 @@ for f in apps/search-api/migrations/0001_product_index.sql \
     -c apps/web/dist/taiwanhaul/wrangler.json --file "$f"
 done
 
-# 3. Warm measurements (30 sequential requests after 1 warmup request)
-#    Start `bunx wrangler dev -c apps/web/dist/taiwanhaul/wrangler.json --persist-to "$PERSIST_DIR" --port 8787`
-#    in another terminal, wait until ready, then run:
+# 3. Start wrangler dev in THIS SAME terminal (which holds $PERSIST_DIR):
+bunx wrangler dev -c apps/web/dist/taiwanhaul/wrangler.json --persist-to "$PERSIST_DIR" --port 8787
+
+# 4. In a SECOND terminal (no env vars needed), run warm measurements (30 sequential requests after 1 warmup):
 curl -sS -o /dev/null 'http://127.0.0.1:8787/api/search?q=pineapple&locale=en&market=SG'
 for i in $(seq 1 30); do
   curl -sS -D - -o /dev/null -w 'rtt_s=%{time_total}\n' \
@@ -84,7 +85,7 @@ for i in $(seq 1 30); do
     | grep -iE '^(server-timing:|rtt_s=)'
 done
 # Note: curl %{time_total} is in seconds (multiply by 1000 for milliseconds).
-# Cold-process measurement: restart `wrangler dev` before each single request (10 runs for /api/search, 5 for /api/health).
+# Cold-process measurement: in Terminal 1, restart `wrangler dev ... --persist-to "$PERSIST_DIR"` before each single request in Terminal 2 (10 runs for /api/search, 5 for /api/health).
 # Compute nearest-rank p50/p95 in Bun/Node:
 #   const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.ceil(p * xs.length) - 1];
 ```
