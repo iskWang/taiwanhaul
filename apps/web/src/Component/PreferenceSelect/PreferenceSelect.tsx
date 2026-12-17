@@ -17,6 +17,6 @@ export function PreferenceSelect() {
     <label htmlFor="locale-select" className="sr-only">{t('prefs.language')}</label>
     <select id="locale-select" value={locale} onChange={(event) => change({ locale: event.target.value })} className="h-9 rounded-lg border border-brand-line bg-white px-2 text-sm">{LOCALES.map((item) => <option key={item.code} value={item.code}>{item.short}</option>)}</select>
     <label htmlFor="market-select" className="sr-only">{t('prefs.market')}</label>
-    <select id="market-select" value={market} onChange={(event) => change({ market: event.target.value })} className="h-9 min-w-0 max-w-[8rem] rounded-lg border border-brand-line bg-white px-2 text-sm sm:max-w-[11rem]">{VISITOR_MARKETS.map((code) => { const item = getMarket(code)!; return <option key={code} value={code}>{item.flag} {item.name[locale] ?? item.name.en}</option> })}</select>
+    <select id="market-select" value={market} onChange={(event) => change({ market: event.target.value })} className="h-9 min-w-0 max-w-[10.5rem] rounded-lg border border-brand-line bg-white px-2 text-sm sm:max-w-[13.5rem]">{VISITOR_MARKETS.map((code) => { const item = getMarket(code)!; return <option key={code} value={code}>{item.flag} {item.name[locale] ?? item.name.en} ({item.currency})</option> })}</select>
   </div>
 }

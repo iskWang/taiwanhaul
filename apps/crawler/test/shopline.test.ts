@@ -167,5 +167,13 @@ describe('parseShoplineProduct', () => {
     expect(parseShoplineProduct(productPage(zeroSale), '')?.variants[0].amount).toBe(200);
     expect(parseShoplineProduct(productPage(stringRegular), '')?.variants[0].amount).toBeNull();
   });
+
+  test('fails closed when variations field is missing or not an array', () => {
+    const missingVariations = product();
+    delete missingVariations.variations;
+    expect(parseShoplineProduct(productPage(missingVariations), '')).toBeNull();
+    expect(parseShoplineProduct(productPage(product({ variations: null })), '')).toBeNull();
+    expect(parseShoplineProduct(productPage(product({ variations: {} })), '')).toBeNull();
+  });
 });
 
