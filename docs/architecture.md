@@ -42,7 +42,7 @@ The web Worker's daily 01:00 UTC cron refreshes a single D1 `fx_rates` row from 
 
 In the generated `syumai/workers-go` wrapper (`apps/search-api/build/worker.mjs:18-43`), module loading (`mod = await loadModule()`) runs once per Worker isolate on its first `/api/search` call, whereas `new Go()`, `new WebAssembly.Instance(mod, ...)`, `go.run(instance, ctx)`, and `await readyPromise` run on **every** `/api/search` request even when the isolate is warm.
 
-> **Status:** Only local `workerd` baseline numbers have been measured so far. **Production p50/p95 numbers are pending post-deploy verification** after `#70` is deployed to production.
+> **Status:** Local `workerd` baseline and warm production (`taiwanhaul.com`) numbers are recorded below. Production cold-isolate numbers (`coldStart == true`) still require reading Cloudflare Workers Observability Logs after isolate eviction.
 
 #### Local `workerd` baseline (2026-12-16)
 
@@ -90,17 +90,28 @@ done
 #   const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.ceil(p * xs.length) - 1];
 ```
 
-#### Post-deploy production / staging measurement (pending deploy)
+#### Production warm measurement (2026-12-17)
 
-Production edge cold-start and D1 network latency differ from local `workerd` and must be recorded here once deployed:
+Measured against production `https://taiwanhaul.com` (deployed SHA `6e5d68a`, Cloudflare edge colo `TPE`, after 1 warmup request, with 200 ms spacing on `/api/search`). Rapid sequential `/api/search` bursts hit Cloudflare WAF rate limiting (`7` of `30` requests returned HTTP `429`), so `/api/search` percentiles below are computed over the `23` HTTP `200` responses using nearest-rank (`sorted[Math.ceil(p * n) - 1]`).
 
-1. **Warm per-request latency (30 samples, discard 1st):**
+| Measurement | Samples | p50 (ms) | p95 (ms) | What it actually includes |
+|---|---:|---:|---:|---|
+| Warm `GET /api/health` RTT | 30 | 92.0 | 110.3 | Client-to-`TPE` HTTPS RTT + pure TS handler + D1 `SELECT 1` + `fx_rates` check (no WASM) |
+| Warm `GET /api/search` `Server-Timing: search` | 23 | 115.0 | 121.0 | In-handler timer on warm isolate: per-request `WebAssembly.Instance` + `go.run` + D1 search (`mod` cached) |
+| Warm `GET /api/search` `Server-Timing: fx` | 23 | 40.0 | 42.0 | In-handler D1 `fx_rates` read + FX snapshot validation |
+| Warm `GET /api/search` `Server-Timing: total` | 23 | 155.0 | 162.0 | Combined server-side `/api/search` handler duration (`search` + `fx`) |
+| Warm `GET /api/search` RTT | 23 | 193.9 | 210.9 | Full client-to-`TPE` HTTPS round-trip on warm isolate |
+
+#### Reproducing production / staging measurements
+
+1. **Warm per-request latency (30 samples, discard 1st; space requests ≥600 ms to stay under the `20 req / 10s` WAF rate limit):**
    ```sh
    curl -sS -o /dev/null 'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG'
    for i in $(seq 1 30); do
-     curl -sS -D - -o /dev/null -w 'ttfb=%{time_starttransfer} total=%{time_total}\n' \
+     sleep 0.6
+     curl -sS -D - -o /dev/null -w 'code=%{http_code} ttfb=%{time_starttransfer} total=%{time_total}\n' \
        'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG' \
-       | grep -iE '^(server-timing:|ttfb=)'
+       | grep -iE '^(server-timing:|code=)'
    done
    ```
 2. **First-search vs warm isolate separation:** in Cloudflare Workers Observability Logs, filter `event == "api_search"` and compare `searchMs` / `totalMs` percentiles (nearest-rank p50/p95) for `coldStart == true` (first `/api/search` in isolate: includes `loadModule()`) vs `coldStart == false` (warm isolate: per-request `WebAssembly.Instance` + `go.run` + D1). Note that true Worker isolate cold-start time prior to handler entry must be read from Cloudflare platform/edge RTT metrics rather than in-handler `searchMs`.
@@ -215,7 +226,7 @@ Use the capitalized terms in [CONTEXT.md](../CONTEXT.md): Product, Variant, Plat
 
 - Platforms' terms restrict automated access (momo and Coupang explicitly), so only eligible brand-run shops are collected. A shop can remove itself at any time through its terms or `robots.txt`.
 - A private database does not prevent collection of Product data returned by a public API.
-- Go on Cloudflare Workers has a local `workerd` baseline (see [Go/WASM latency benchmark](#gowasm-latency-benchmark)), but production edge cold-start and D1 latency still need post-deploy measurement.
+- Go on Cloudflare Workers has local `workerd` and warm production (`TPE` edge) baselines (see [Go/WASM latency benchmark](#gowasm-latency-benchmark)); production cold-isolate (`coldStart == true`) latency still requires reading Workers Observability Logs after isolate eviction.
 - The Product Index cannot guarantee coverage of every Taiwanese e-commerce Product.
 
 ## Future Experiments

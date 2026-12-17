@@ -3,6 +3,7 @@ import { useSearchContext } from '@/Container/Search'
 import { ProductCard } from '@/Component/ProductCard'
 import { SkeletonCards, StateBlock } from '@/Component/StateBlock'
 import { LOCALES } from '@/Lib/i18n'
+import { getMarket } from '@/Lib/market'
 import { buildExternalShopLinks } from '@/Lib/search/external'
 import { useAppContext } from '@/Container/App'
 
@@ -32,6 +33,8 @@ export function SearchPresentation() {
       ? 'search.errorTooLong'
       : null
   const externalLinks = buildExternalShopLinks(response?.searchTerms, query)
+  const marketInfo = getMarket(market)
+  const marketLabel = marketInfo ? `${marketInfo.flag} ${marketInfo.name[locale] ?? marketInfo.name.en}` : market
 
   return <section id="search" className="px-4 pb-12 pt-12 sm:px-6 sm:pt-20" aria-labelledby="hero-title">
     <div className="mx-auto max-w-3xl text-center motion-safe:animate-rise-in">
@@ -47,6 +50,7 @@ export function SearchPresentation() {
         <span className="text-sm text-brand-muted">{t('search.suggestionsLabel')}:</span>
         {suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => { setInput(suggestion); void runSearch(suggestion, 'suggestion').catch(() => {}) }} className="rounded-full border border-brand-line bg-white px-3 py-1.5 text-sm text-brand-ink hover:border-brand-teal hover:text-brand-teal focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-teal">{suggestion}</button>)}
       </div>
+      {marketInfo && marketInfo.currency !== 'TWD' && <p id="search-fx-hint" className="m-0 mt-3 text-xs text-brand-muted">{t('search.fxHint', { market: marketLabel, currency: marketInfo.currency })}</p>}
     </div>
     <div className="mx-auto mt-8 max-w-4xl" aria-live="polite" aria-busy={status === 'loading'} hidden={status === 'idle'}>
       {status === 'loading' && <>

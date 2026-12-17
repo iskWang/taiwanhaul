@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AppContainer } from '../src/Container/App/index.ts';
+import { SearchContainer } from '../src/Container/Search/index.ts';
+import { PreferenceSelect } from '../src/Component/PreferenceSelect/index.ts';
+import { SearchPresentation } from '../src/Presentation/Search/index.ts';
 import { ProductCard, taipeiDate } from '../src/Component/ProductCard/ProductCard.tsx';
 import type { ApiProduct, ApiOffer } from '../src/Lib/search/type.ts';
 
@@ -45,4 +48,24 @@ test('product card renders a brand direct-shop Offer with no Platform', () => {
   const html = render(offer({ merchant: { id: 'm-brand', name: 'Brand Official Shop' } }));
   assert.match(html, /Brand Official Shop/);
   assert.match(html, /NT\$500/);
+});
+
+test('preference selector shows each market currency code and search shows the active FX currency hint', () => {
+  const prevLocation = globalThis.location;
+  Object.assign(globalThis, { location: { search: '?lang=zh-TW&market=MY', href: 'http://localhost/?lang=zh-TW&market=MY' } });
+  try {
+    const html = renderToStaticMarkup(
+      createElement(
+        AppContainer,
+        null,
+        createElement(PreferenceSelect),
+        createElement(SearchContainer, null, createElement(SearchPresentation)),
+      ),
+    );
+    assert.match(html, /新加坡 \(SGD\)/);
+    assert.match(html, /馬來西亞 \(MYR\)/);
+    assert.match(html, /id="search-fx-hint"[^>]*>[^<]*MYR[^<]*馬來西亞/);
+  } finally {
+    Object.assign(globalThis, { location: prevLocation });
+  }
 });
