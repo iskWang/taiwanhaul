@@ -104,11 +104,11 @@ Measured against production `https://taiwanhaul.com` (deployed SHA `6e5d68a`, Cl
 
 #### Reproducing production / staging measurements
 
-1. **Warm per-request latency (30 samples, discard 1st; space requests ≥200 ms to avoid WAF 429):**
+1. **Warm per-request latency (30 samples, discard 1st; space requests ≥600 ms to stay under the `20 req / 10s` WAF rate limit):**
    ```sh
    curl -sS -o /dev/null 'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG'
    for i in $(seq 1 30); do
-     sleep 0.2
+     sleep 0.6
      curl -sS -D - -o /dev/null -w 'code=%{http_code} ttfb=%{time_starttransfer} total=%{time_total}\n' \
        'https://taiwanhaul.com/api/search?q=pineapple&locale=en&market=SG' \
        | grep -iE '^(server-timing:|code=)'
