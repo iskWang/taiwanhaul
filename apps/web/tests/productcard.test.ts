@@ -21,10 +21,10 @@ const render = (o: ApiOffer, market = 'SG') => {
   return renderToStaticMarkup(createElement(AppContainer, null, createElement(ProductCard, { product, market, locale: 'en' })));
 };
 
-test('product card shows the TWD price, the Local Estimate and its FX date', () => {
+test('product card shows the TWD price, the Local Estimate on its own line, and its FX date', () => {
   const html = render(offer({ localEstimate: { amount: 20, currency: 'SGD', fxDate: '2026-11-26' } }));
   assert.match(html, /NT\$500/);
-  assert.match(html, /≈ SGD\s?20 \(FX 2026-11-26\)/);
+  assert.match(html, /<\/p><p[^>]*>≈ SGD\s?20 \(FX 2026-11-26\)<\/p>/);
 });
 
 test('product card hides the Local Estimate when the Worker sent none', () => {

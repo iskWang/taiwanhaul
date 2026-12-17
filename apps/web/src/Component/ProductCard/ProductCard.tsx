@@ -46,7 +46,10 @@ export function ProductCard({ product, market, locale }: ProductCardProps) {
       const local = fresh && offer.localEstimate?.currency === MARKETS[market]?.currency ? offer.localEstimate : undefined
       return <li key={offer.id}>
         <p className="m-0 text-sm font-medium">{offer.merchant.name}</p>
-        {fresh ? <p className="m-0 font-semibold text-brand-teal">{formatMoney({ amount: offer.amount!, currency: 'TWD' }, locale)} <span className="text-xs font-normal text-brand-muted">{t('search.lastChecked')}: <time dateTime={offer.checkedOn!}>{offer.checkedOn}</time></span>{local && <span className="ml-2 text-sm font-normal text-brand-muted">{t('search.approx', { price: formatMoney(local, locale), date: local.fxDate })}</span>}</p> : <p className="m-0 text-sm"><a href={offer.outboundLink} target="_blank" rel="noopener noreferrer" className="font-semibold text-brand-teal underline">{t('search.checkPrice')}</a></p>}
+        {fresh ? <>
+          <p className="m-0 font-semibold text-brand-teal">{formatMoney({ amount: offer.amount!, currency: 'TWD' }, locale)} <span className="text-xs font-normal text-brand-muted">{t('search.lastChecked')}: <time dateTime={offer.checkedOn!}>{offer.checkedOn}</time></span></p>
+          {local && <p className="m-0 mt-0.5 text-sm text-brand-muted">{t('search.approx', { price: formatMoney(local, locale), date: local.fxDate })}</p>}
+        </> : <p className="m-0 text-sm"><a href={offer.outboundLink} target="_blank" rel="noopener noreferrer" className="font-semibold text-brand-teal underline">{t('search.checkPrice')}</a></p>}
         {fresh && <a href={offer.outboundLink} target="_blank" rel="noopener noreferrer" className="text-sm font-semibold text-brand-teal underline">{t('search.viewAtShop')}</a>}
       </li>
     })}</ul>
