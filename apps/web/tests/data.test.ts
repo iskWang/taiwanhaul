@@ -26,6 +26,8 @@ test('locale files define the same keys and suggestion lists', () => {
   for (const { code, messages } of LOCALES) {
     assert.deepEqual(keyPaths(messages).sort(), keyPaths(en).sort(), code);
     assert.ok(Array.isArray(messages.search.suggestions) && messages.search.suggestions.length, code);
+    assert.match(messages.search.fxHint, /\{currency\}/, `${code} fxHint missing {currency}`);
+    assert.match(messages.search.fxHint, /\{market\}/, `${code} fxHint missing {market}`);
   }
 });
 
