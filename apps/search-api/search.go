@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
@@ -89,17 +90,15 @@ func chineseTerms(query, normalized string, results []api.Product, aliases map[s
 	}
 	return terms
 }
-// foldSearchText folds ASCII A-Z and all Vietnamese uppercase/lowercase
-// diacritic letters to lowercase ASCII, and strips Latin combining marks
-// (U+0300..U+036F) only when following a folded ASCII Latin letter.
-// Non-ASCII non-Vietnamese characters (e.g. Han, Thai, Cyrillic, İ, K, Ñ)
-// are preserved verbatim so SQL GLOB pre-filtering has an exact closed
-// equivalence set with foldSearchText.
+// foldSearchText lowercases Unicode text, folds Vietnamese diacritic letters
+// to ASCII, and strips Latin combining marks (U+0300..U+036F) only when
+// following a folded ASCII Latin letter.
 func foldSearchText(s string) string {
+	lower := strings.ToLower(s)
 	var b strings.Builder
-	b.Grow(len(s))
+	b.Grow(len(lower))
 	prevLatin := false
-	for _, r := range s {
+	for _, r := range lower {
 		if prevLatin && r >= 0x0300 && r <= 0x036F {
 			continue
 		}
@@ -111,29 +110,20 @@ func foldSearchText(s string) string {
 }
 
 func foldVietnameseRune(r rune) rune {
-	if r >= 'A' && r <= 'Z' {
-		return r + ('a' - 'A')
-	}
 	switch r {
-	case 'à', 'á', 'ả', 'ã', 'ạ', 'ă', 'ằ', 'ắ', 'ẳ', 'ẵ', 'ặ', 'â', 'ầ', 'ấ', 'ẩ', 'ẫ', 'ậ',
-		'À', 'Á', 'Ả', 'Ã', 'Ạ', 'Ă', 'Ằ', 'Ắ', 'Ẳ', 'Ẵ', 'Ặ', 'Â', 'Ầ', 'Ấ', 'Ẩ', 'Ẫ', 'Ậ':
+	case 'à', 'á', 'ả', 'ã', 'ạ', 'ă', 'ằ', 'ắ', 'ẳ', 'ẵ', 'ặ', 'â', 'ầ', 'ấ', 'ẩ', 'ẫ', 'ậ':
 		return 'a'
-	case 'đ', 'Đ':
+	case 'đ':
 		return 'd'
-	case 'è', 'é', 'ẻ', 'ẽ', 'ẹ', 'ê', 'ề', 'ế', 'ể', 'ễ', 'ệ',
-		'È', 'É', 'Ẻ', 'Ẽ', 'Ẹ', 'Ê', 'Ề', 'Ế', 'Ể', 'Ễ', 'Ệ':
+	case 'è', 'é', 'ẻ', 'ẽ', 'ẹ', 'ê', 'ề', 'ế', 'ể', 'ễ', 'ệ':
 		return 'e'
-	case 'ì', 'í', 'ỉ', 'ĩ', 'ị',
-		'Ì', 'Í', 'Ỉ', 'Ĩ', 'Ị':
+	case 'ì', 'í', 'ỉ', 'ĩ', 'ị':
 		return 'i'
-	case 'ò', 'ó', 'ỏ', 'õ', 'ọ', 'ô', 'ồ', 'ố', 'ổ', 'ỗ', 'ộ', 'ơ', 'ờ', 'ớ', 'ở', 'ỡ', 'ợ',
-		'Ò', 'Ó', 'Ỏ', 'Õ', 'Ọ', 'Ô', 'Ồ', 'Ố', 'Ổ', 'Ỗ', 'Ộ', 'Ơ', 'Ờ', 'Ớ', 'Ở', 'Ỡ', 'Ợ':
+	case 'ò', 'ó', 'ỏ', 'õ', 'ọ', 'ô', 'ồ', 'ố', 'ổ', 'ỗ', 'ộ', 'ơ', 'ờ', 'ớ', 'ở', 'ỡ', 'ợ':
 		return 'o'
-	case 'ù', 'ú', 'ủ', 'ũ', 'ụ', 'ư', 'ừ', 'ứ', 'ử', 'ữ', 'ự',
-		'Ù', 'Ú', 'Ủ', 'Ũ', 'Ụ', 'Ư', 'Ừ', 'Ứ', 'Ử', 'Ữ', 'Ự':
+	case 'ù', 'ú', 'ủ', 'ũ', 'ụ', 'ư', 'ừ', 'ứ', 'ử', 'ữ', 'ự':
 		return 'u'
-	case 'ỳ', 'ý', 'ỷ', 'ỹ', 'ỵ',
-		'Ỳ', 'Ý', 'Ỷ', 'Ỹ', 'Ỵ':
+	case 'ỳ', 'ý', 'ỷ', 'ỹ', 'ỵ':
 		return 'y'
 	default:
 		return r
@@ -196,8 +186,9 @@ const nfdCombiningGlob = "*[\u0300-\u036f]*"
 
 // globPatternForFoldedTerm builds a bounded SQLite GLOB pre-filter pattern with
 // ONLY leading and trailing '*' wildcards (no interior '*', preventing
-// exponential GLOB backtracking). Its character classes are an exact 1-to-1
-// inverse of foldVietnameseRune.
+// exponential GLOB backtracking). Its character classes cover all Unicode
+// case-folded equivalents (including İ->i, K->k, ſ->s, and non-ASCII letters
+// such as Ñ/ñ) and all NFC Vietnamese variants.
 func globPatternForFoldedTerm(folded string) string {
 	var b strings.Builder
 	b.WriteByte('*')
@@ -215,9 +206,13 @@ func globPatternForFoldedTerm(folded string) string {
 		case 'e':
 			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]")
 		case 'i':
-			b.WriteString("[iIìíỉĩịÌÍỈĨỊ]")
+			b.WriteString("[iIİìíỉĩịÌÍỈĨỊ]")
+		case 'k':
+			b.WriteString("[kKK]")
 		case 'o':
 			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]")
+		case 's':
+			b.WriteString("[sSſ]")
 		case 'u':
 			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]")
 		case 'y':
@@ -231,6 +226,13 @@ func globPatternForFoldedTerm(folded string) string {
 				b.WriteByte('[')
 				b.WriteRune(r)
 				b.WriteRune(r - ('a' - 'A'))
+				b.WriteByte(']')
+			} else if next := unicode.SimpleFold(r); next != r {
+				b.WriteByte('[')
+				b.WriteRune(r)
+				for f := next; f != r; f = unicode.SimpleFold(f) {
+					b.WriteRune(f)
+				}
 				b.WriteByte(']')
 			} else {
 				b.WriteRune(r)

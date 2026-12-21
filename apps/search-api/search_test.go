@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
+	"unicode"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
 	"github.com/uptrace/bun"
@@ -633,7 +633,7 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 		t.Fatalf("r710 results=%+v", r710.Results)
 	}
 
-	// 6. NFD Vietnamese stored in DB + non-ASCII special letters ("İ", "K", "Ñ") must match end-to-end.
+	// 6. NFD Vietnamese stored in DB + non-ASCII case-insensitive letters ("İ", "K", "Ñ"/"ñ") must match end-to-end.
 	if _, err := sqlDB.Exec(`
 		INSERT INTO products (id, brand, name, model, category) VALUES
 			('nfd-vi-prod', 'NFD Bakery', 'ba` + "\u0301" + `nh mi` + "\u0300" + `', '', 'food'),
@@ -656,24 +656,41 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 			t.Fatalf("NFD DB query %q returned %+v, want nfd-vi-prod", q, resp.Results)
 		}
 	}
-	for _, q := range []string{"İstanbK", "PiÑa"} {
+	for _, q := range []string{"İstanbK", "istanbk", "PiÑa", "piña", "PIÑA"} {
 		resp := callAPI(q, "en")
 		if len(resp.Results) != 1 || resp.Results[0].Id != "unicode-special-prod" {
 			t.Fatalf("special Unicode query %q returned %+v, want unicode-special-prod", q, resp.Results)
 		}
 	}
 
-	// 7. Adversarial repeated-character query with non-matching tail against a 500-char field must finish quickly (no GLOB backtracking).
-	start := time.Now()
-	adv := callAPI(strings.Repeat("a", 60)+"z", "en")
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("adversarial repeated-char query took %v (possible GLOB backtracking)", elapsed)
+	// 7. Deterministic no-backtracking check: GLOB pattern has ONLY leading/trailing '*' (never interior '*'),
+	// and an adversarial repeated-character query with non-matching tail returns 0 results.
+	advQuery := strings.Repeat("a", 60) + "z"
+	advPattern := globPatternForFoldedTerm(foldSearchText(advQuery))
+	if !strings.HasPrefix(advPattern, "*") || !strings.HasSuffix(advPattern, "*") || strings.Count(advPattern, "*") != 2 {
+		t.Fatalf("GLOB pattern must contain only leading/trailing '*': %s", advPattern)
 	}
+	adv := callAPI(advQuery, "en")
 	if len(adv.Results) != 0 {
 		t.Fatalf("expected 0 results for adversarial query, got %+v", adv.Results)
 	}
 
-	// 8. SQL pre-filter returns only the rare NFD row (0 NFC rows) for a zero-result query, and Go rejects it.
+	// 8. Exhaustive Unicode invariant: every rune folded by foldSearchText must be covered by globPatternForFoldedTerm.
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !unicode.IsPrint(r) || r == '*' || r == '?' || r == '[' {
+			continue
+		}
+		folded := foldSearchText(string(r))
+		if folded == "" {
+			continue
+		}
+		pat := globPatternForFoldedTerm(folded)
+		if !strings.ContainsRune(pat, r) {
+			t.Fatalf("globPatternForFoldedTerm(%q) = %q does not cover rune %U (%q)", folded, pat, r, string(r))
+		}
+	}
+
+	// 9. SQL pre-filter returns only the rare NFD row (0 NFC rows) for a zero-result query, and Go rejects it.
 	var zeroCandidates []searchRow
 	if err := buildSearchQuery(bun.NewDB(sqlDB, sqlitedialect.New()), "zzzz-no-match", "zzzz-no-match", nil).Scan(t.Context(), &zeroCandidates); err != nil {
 		t.Fatalf("zero-result SQL pre-filter failed: %v", err)
