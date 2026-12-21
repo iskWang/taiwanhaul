@@ -663,19 +663,28 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 		}
 	}
 
-	// 7. Deterministic no-backtracking check: GLOB pattern has ONLY leading/trailing '*' (never interior '*'),
-	// and an adversarial repeated-character query with non-matching tail returns 0 results.
-	advQuery := strings.Repeat("a", 60) + "z"
-	advPattern := globPatternForFoldedTerm(foldSearchText(advQuery))
-	if !strings.HasPrefix(advPattern, "*") || !strings.HasSuffix(advPattern, "*") || strings.Count(advPattern, "*") != 2 {
-		t.Fatalf("GLOB pattern must contain only leading/trailing '*': %s", advPattern)
+	// 7. Deterministic D1 GLOB byte-length & no-backtracking checks:
+	// every GLOB pattern must stay <= maxGlobPatternBytes (under Cloudflare D1's 50-byte limit)
+	// and contain ONLY leading/trailing '*' (never interior '*').
+	if len(nfdCombiningGlob) > maxGlobPatternBytes {
+		t.Fatalf("nfdCombiningGlob length=%d exceeds %d", len(nfdCombiningGlob), maxGlobPatternBytes)
 	}
-	adv := callAPI(advQuery, "en")
+	for _, sample := range []string{"pineapple cake", "banh dua", strings.Repeat("a", 200), strings.Repeat("鳳", 200), strings.Repeat("a", 60) + "z"} {
+		pat := globPatternForFoldedTerm(foldSearchText(sample))
+		if len(pat) > maxGlobPatternBytes {
+			t.Fatalf("GLOB pattern for %q is %d bytes (> %d): %s", sample, len(pat), maxGlobPatternBytes, pat)
+		}
+		if !strings.HasPrefix(pat, "*") || !strings.HasSuffix(pat, "*") || strings.Count(pat, "*") != 2 {
+			t.Fatalf("GLOB pattern must contain only leading/trailing '*': %s", pat)
+		}
+	}
+	adv := callAPI(strings.Repeat("a", 60)+"z", "en")
 	if len(adv.Results) != 0 {
 		t.Fatalf("expected 0 results for adversarial query, got %+v", adv.Results)
 	}
 
-	// 8. Exhaustive Unicode invariant: every rune folded by foldSearchText must be covered by globPatternForFoldedTerm.
+	// 8. Exhaustive Unicode invariant: every rune folded by foldSearchText must be covered by globPatternForFoldedTerm
+	// (either matched via single-char '?' wildcard or explicitly present in the pattern).
 	for r := rune(0); r <= unicode.MaxRune; r++ {
 		if !unicode.IsPrint(r) || r == '*' || r == '?' || r == '[' {
 			continue
@@ -685,7 +694,7 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 			continue
 		}
 		pat := globPatternForFoldedTerm(folded)
-		if !strings.ContainsRune(pat, r) {
+		if pat != "*?*" && !strings.ContainsRune(pat, r) {
 			t.Fatalf("globPatternForFoldedTerm(%q) = %q does not cover rune %U (%q)", folded, pat, r, string(r))
 		}
 	}

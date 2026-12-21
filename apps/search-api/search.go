@@ -178,66 +178,46 @@ func bestFieldScore(rawField string, directTerms, dictTerms []string, exactW, pr
 	return best
 }
 
+// maxGlobPatternBytes keeps every SQLite GLOB pattern safely under Cloudflare
+// D1's 50-byte SQLITE_MAX_LIKE_PATTERN_LENGTH limit.
+const maxGlobPatternBytes = 40
+
 // nfdCombiningGlob matches any field containing a Latin combining diacritical
-// mark (U+0300..U+036F) using only leading/trailing wildcards so rare NFD-stored
-// DB values are forwarded to Go for exact folded matching without introducing
-// interior wildcards into query GLOB patterns.
+// mark (U+0300..U+036F) using only leading/trailing wildcards (9 bytes total)
+// so rare NFD-stored DB values are forwarded to Go for exact folded matching.
 const nfdCombiningGlob = "*[\u0300-\u036f]*"
 
-// globPatternForFoldedTerm builds a bounded SQLite GLOB pre-filter pattern with
-// ONLY leading and trailing '*' wildcards (no interior '*', preventing
-// exponential GLOB backtracking). Its character classes cover all Unicode
-// case-folded equivalents (including İ->i, K->k, ſ->s, and non-ASCII letters
-// such as Ñ/ñ) and all NFC Vietnamese variants.
+// globPatternForFoldedTerm builds a compact, conservative SQLite GLOB
+// pre-filter pattern (<= maxGlobPatternBytes UTF-8 bytes, ONLY leading and
+// trailing '*' wildcards to prevent exponential GLOB backtracking). Letters
+// that participate in Vietnamese diacritic or non-ASCII Unicode case folding
+// use '?' (matching any single UTF-8 character in 1 byte), while plain ASCII
+// consonants use [xX]. Callers always verify the full folded match in Go via
+// scoreSearchRow.
 func globPatternForFoldedTerm(folded string) string {
 	var b strings.Builder
+	b.Grow(maxGlobPatternBytes)
 	b.WriteByte('*')
-	count := 0
 	for _, r := range folded {
-		if count >= 64 {
-			break
-		}
-		count++
+		var token string
 		switch r {
-		case 'a':
-			b.WriteString("[aAàáảãạăằắẳẵặâầấẩẫậÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ]")
-		case 'd':
-			b.WriteString("[dDđĐ]")
-		case 'e':
-			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]")
-		case 'i':
-			b.WriteString("[iIİìíỉĩịÌÍỈĨỊ]")
-		case 'k':
-			b.WriteString("[kKK]")
-		case 'o':
-			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]")
-		case 's':
-			b.WriteString("[sSſ]")
-		case 'u':
-			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]")
-		case 'y':
-			b.WriteString("[yYỳýỷỹỵỲÝỶỸỴ]")
+		case 'a', 'd', 'e', 'i', 'k', 'o', 's', 'u', 'y':
+			token = "?"
 		case '*', '?', '[':
-			b.WriteByte('[')
-			b.WriteRune(r)
-			b.WriteByte(']')
+			token = "[" + string(r) + "]"
 		default:
 			if r >= 'a' && r <= 'z' {
-				b.WriteByte('[')
-				b.WriteRune(r)
-				b.WriteRune(r - ('a' - 'A'))
-				b.WriteByte(']')
-			} else if next := unicode.SimpleFold(r); next != r {
-				b.WriteByte('[')
-				b.WriteRune(r)
-				for f := next; f != r; f = unicode.SimpleFold(f) {
-					b.WriteRune(f)
-				}
-				b.WriteByte(']')
+				token = "[" + string(r) + string(r-('a'-'A')) + "]"
+			} else if unicode.SimpleFold(r) != r {
+				token = "?"
 			} else {
-				b.WriteRune(r)
+				token = string(r)
 			}
 		}
+		if b.Len()+len(token)+1 > maxGlobPatternBytes {
+			break
+		}
+		b.WriteString(token)
 	}
 	b.WriteByte('*')
 	return b.String()
