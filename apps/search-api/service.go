@@ -88,35 +88,34 @@ func (s searchService) SearchProducts(w http.ResponseWriter, r *http.Request, pa
 }
 
 func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.SelectQuery {
-	searchTerms := buildSearchTerms(q, normalized, terms)
+	foldedTerms := foldUniqueTerms(append([]string{q, normalized}, terms...)...)
 	query := db.NewSelect().Model((*searchRow)(nil)).
 		Join("JOIN variants AS v ON v.product_id=p.id").
 		Join("JOIN offers AS o ON o.variant_id=v.id AND o.hidden=0").
 		Join("JOIN merchants AS m ON m.id=o.merchant_id").
 		Join("LEFT JOIN aliases AS a ON a.product_id=p.id").
-		ColumnExpr("p.id,p.brand,p.name,p.model,v.id AS variant_id,v.name AS variant_name")
-	if normalized != "" && normalized != q {
-		query = query.
-			ColumnExpr("MIN(CASE WHEN p.name = ? COLLATE NOCASE OR p.name = ? COLLATE NOCASE OR a.alias = ? COLLATE NOCASE OR a.alias = ? COLLATE NOCASE THEN 0 ELSE 1 END) AS exact", q, normalized, q, normalized).
-			ColumnExpr("MIN(CASE WHEN instr(lower(p.brand),lower(?))>0 OR instr(lower(p.name),lower(?))>0 OR instr(lower(p.model),lower(?))>0 OR instr(lower(v.name),lower(?))>0 OR instr(lower(a.alias),lower(?))>0 OR instr(lower(p.brand),lower(?))>0 OR instr(lower(p.name),lower(?))>0 OR instr(lower(p.model),lower(?))>0 OR instr(lower(v.name),lower(?))>0 OR instr(lower(a.alias),lower(?))>0 THEN 0 ELSE 1 END) AS direct", q, q, q, q, q, normalized, normalized, normalized, normalized, normalized)
-	} else {
-		query = query.
-			ColumnExpr("MIN(CASE WHEN p.name = ? COLLATE NOCASE OR a.alias = ? COLLATE NOCASE THEN 0 ELSE 1 END) AS exact", q, q).
-			ColumnExpr("MIN(CASE WHEN instr(lower(p.brand),lower(?))>0 OR instr(lower(p.name),lower(?))>0 OR instr(lower(p.model),lower(?))>0 OR instr(lower(v.name),lower(?))>0 OR instr(lower(a.alias),lower(?))>0 THEN 0 ELSE 1 END) AS direct", q, q, q, q, q)
+		ColumnExpr("p.id,p.brand,p.name,p.model,p.category,v.id AS variant_id,v.name AS variant_name").
+		Group("p.id", "v.id")
+	if len(foldedTerms) == 0 {
+		return query.Where("1 = 0")
 	}
-	query = query.Group("p.id", "v.id")
 	query.WhereGroup("OR", func(qb *bun.SelectQuery) *bun.SelectQuery {
+		fields := []string{"p.brand", "p.name", "p.model", "p.category", "v.name", "a.alias"}
 		first := true
-		for _, term := range searchTerms {
-			for _, field := range []string{"p.brand", "p.name", "p.model", "p.category", "v.name", "a.alias"} {
-				condition := "instr(lower(" + field + "),lower(?)) > 0"
+		for _, term := range foldedTerms {
+			pattern := globPatternForFoldedTerm(term)
+			for _, field := range fields {
+				condition := field + " GLOB ?"
 				if first {
-					qb = qb.Where(condition, term)
+					qb = qb.Where(condition, pattern)
 					first = false
 				} else {
-					qb = qb.WhereOr(condition, term)
+					qb = qb.WhereOr(condition, pattern)
 				}
 			}
+		}
+		for _, field := range fields {
+			qb = qb.WhereOr(field+" GLOB ?", nfdCombiningGlob)
 		}
 		return qb
 	})
@@ -124,21 +123,61 @@ func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.Sel
 }
 
 func (s searchService) search(r *http.Request, q, normalized string, terms []string) ([]api.Product, map[string]string, error) {
-	var rows []searchRow
-	if err := buildSearchQuery(s.db, q, normalized, terms).Scan(r.Context(), &rows); err != nil {
+	var candidates []searchRow
+	if err := buildSearchQuery(s.db, q, normalized, terms).Scan(r.Context(), &candidates); err != nil {
 		return nil, nil, err
 	}
+	if len(candidates) == 0 {
+		return []api.Product{}, map[string]string{}, nil
+	}
+
+	candidateProductIDs := make([]string, 0, len(candidates))
+	seenCandidateProducts := make(map[string]bool, len(candidates))
+	for _, row := range candidates {
+		if !seenCandidateProducts[row.ID] {
+			seenCandidateProducts[row.ID] = true
+			candidateProductIDs = append(candidateProductIDs, row.ID)
+		}
+	}
+
+	var aliasRows []aliasModel
+	err := s.db.NewSelect().Model(&aliasRows).
+		Where("product_id IN (?)", bun.In(candidateProductIDs)).
+		OrderExpr("product_id ASC").OrderExpr("alias ASC").Scan(r.Context())
+	if err != nil {
+		return nil, nil, err
+	}
+	allAliases := make(map[string][]string, len(candidateProductIDs))
+	zhTWAliases := make(map[string]string, len(candidateProductIDs))
+	for _, row := range aliasRows {
+		allAliases[row.ProductID] = append(allAliases[row.ProductID], row.Alias)
+		if row.Locale == "zh-TW" {
+			if _, ok := zhTWAliases[row.ProductID]; !ok {
+				zhTWAliases[row.ProductID] = row.Alias
+			}
+		}
+	}
+
+	directTerms := foldUniqueTerms(q, normalized)
+	dictTerms := foldUniqueTerms(terms...)
+	rows := make([]searchRow, 0, len(candidates))
+	for _, row := range candidates {
+		exact, score := scoreSearchRow(row, allAliases[row.ID], directTerms, dictTerms)
+		if score > 0 {
+			row.ExactMatch = exact
+			row.Score = score
+			rows = append(rows, row)
+		}
+	}
 	sortSearchRows(rows)
+
 	variantIDs := make([]string, 0, len(rows))
-	productIDs := make([]string, 0, len(rows))
-	seenProducts := make(map[string]bool)
-	aliases := make(map[string]string)
+	aliases := make(map[string]string, len(rows))
 	results := make([]api.Product, 0, len(rows))
 	for _, row := range rows {
 		variantIDs = append(variantIDs, row.VariantID)
-		if !seenProducts[row.ID] {
-			seenProducts[row.ID] = true
-			productIDs = append(productIDs, row.ID)
+		if zh, ok := zhTWAliases[row.ID]; ok {
+			aliases[row.ID] = zh
 		}
 		results = append(results, api.Product{
 			Id:      row.ID,
@@ -151,18 +190,6 @@ func (s searchService) search(r *http.Request, q, normalized string, terms []str
 	}
 	if len(variantIDs) == 0 {
 		return results, aliases, nil
-	}
-	var aliasRows []aliasModel
-	err := s.db.NewSelect().Model(&aliasRows).
-		Where("product_id IN (?)", bun.In(productIDs)).
-		Where("locale = ?", "zh-TW").OrderExpr("product_id ASC").OrderExpr("alias ASC").Scan(r.Context())
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, row := range aliasRows {
-		if _, ok := aliases[row.ProductID]; !ok {
-			aliases[row.ProductID] = row.Alias
-		}
 	}
 	var offers []offerModel
 	if err := buildOffersQuery(s.db, &offers, variantIDs).Scan(r.Context()); err != nil {

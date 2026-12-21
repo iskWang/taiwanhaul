@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
@@ -17,10 +18,11 @@ type searchRow struct {
 	Brand         string `bun:"brand"`
 	Name          string `bun:"name"`
 	Model         string `bun:"model"`
+	Category      string `bun:"category"`
 	VariantID     string `bun:"variant_id"`
 	VariantName   string `bun:"variant_name"`
-	Exact         int    `bun:"exact"`
-	Direct        int    `bun:"direct"`
+	ExactMatch    bool   `bun:"-"`
+	Score         int    `bun:"-"`
 }
 
 func validateQuery(q string) (string, error) {
@@ -38,7 +40,7 @@ func parseTerms(input string) map[string]string {
 	for _, line := range strings.Split(input, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 2 {
-			terms[asciiLower(fields[0])] = fields[1]
+			terms[foldSearchText(fields[0])] = fields[1]
 		}
 	}
 	return terms
@@ -47,30 +49,13 @@ func dictionaryTerms(query string, dictionary map[string]string) []string {
 	seen := make(map[string]bool)
 	var result []string
 	for _, word := range strings.Fields(query) {
-		if chinese, ok := dictionary[asciiLower(word)]; ok && !seen[chinese] {
+		if chinese, ok := dictionary[foldSearchText(word)]; ok && !seen[chinese] {
 			seen[chinese] = true
 			result = append(result, chinese)
 		}
 	}
 	return result
 }
-func buildSearchTerms(q, normalized string, dictTerms []string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(term string) {
-		if term != "" && !seen[term] {
-			seen[term] = true
-			out = append(out, term)
-		}
-	}
-	add(q)
-	add(normalized)
-	for _, term := range dictTerms {
-		add(term)
-	}
-	return out
-}
-
 func chineseTerms(query, normalized string, results []api.Product, aliases map[string]string, found []string) []string {
 	if containsHan(query) {
 		if normalized != "" {
@@ -105,15 +90,181 @@ func chineseTerms(query, normalized string, results []api.Product, aliases map[s
 	}
 	return terms
 }
-func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
+// foldSearchText lowercases Unicode text, folds Vietnamese diacritic letters
+// to ASCII, and strips Latin combining marks (U+0300..U+036F) only when
+// following a folded ASCII Latin letter.
+func foldSearchText(s string) string {
+	lower := strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(lower))
+	prevLatin := false
+	for _, r := range lower {
+		if prevLatin && r >= 0x0300 && r <= 0x036F {
+			continue
+		}
+		folded := foldVietnameseRune(r)
+		b.WriteRune(folded)
+		prevLatin = folded >= 'a' && folded <= 'z'
+	}
+	return b.String()
+}
+
+func foldVietnameseRune(r rune) rune {
+	switch r {
+	case 'à', 'á', 'ả', 'ã', 'ạ', 'ă', 'ằ', 'ắ', 'ẳ', 'ẵ', 'ặ', 'â', 'ầ', 'ấ', 'ẩ', 'ẫ', 'ậ':
+		return 'a'
+	case 'đ':
+		return 'd'
+	case 'è', 'é', 'ẻ', 'ẽ', 'ẹ', 'ê', 'ề', 'ế', 'ể', 'ễ', 'ệ':
+		return 'e'
+	case 'ì', 'í', 'ỉ', 'ĩ', 'ị':
+		return 'i'
+	case 'ò', 'ó', 'ỏ', 'õ', 'ọ', 'ô', 'ồ', 'ố', 'ổ', 'ỗ', 'ộ', 'ơ', 'ờ', 'ớ', 'ở', 'ỡ', 'ợ':
+		return 'o'
+	case 'ù', 'ú', 'ủ', 'ũ', 'ụ', 'ư', 'ừ', 'ứ', 'ử', 'ữ', 'ự':
+		return 'u'
+	case 'ỳ', 'ý', 'ỷ', 'ỹ', 'ỵ':
+		return 'y'
+	default:
+		return r
+	}
+}
+
+func foldUniqueTerms(terms ...string) []string {
+	seen := make(map[string]bool, len(terms))
+	var out []string
+	for _, term := range terms {
+		folded := foldSearchText(strings.TrimSpace(term))
+		if folded != "" && !seen[folded] {
+			seen[folded] = true
+			out = append(out, folded)
 		}
 	}
-	return string(b)
+	return out
 }
+
+func matchFieldScore(foldedField, foldedTerm string, exactW, prefixW, subW int) int {
+	if foldedField == "" || foldedTerm == "" {
+		return 0
+	}
+	if foldedField == foldedTerm {
+		return exactW
+	}
+	if strings.HasPrefix(foldedField, foldedTerm) {
+		return prefixW
+	}
+	if strings.Contains(foldedField, foldedTerm) {
+		return subW
+	}
+	return 0
+}
+
+func bestFieldScore(rawField string, directTerms, dictTerms []string, exactW, prefixW, subW int) int {
+	folded := foldSearchText(rawField)
+	if folded == "" {
+		return 0
+	}
+	best := 0
+	for _, term := range directTerms {
+		if s := matchFieldScore(folded, term, exactW, prefixW, subW); s > best {
+			best = s
+		}
+	}
+	for _, term := range dictTerms {
+		if s := matchFieldScore(folded, term, exactW/2, prefixW/2, subW/2); s > best {
+			best = s
+		}
+	}
+	return best
+}
+
+// nfdCombiningGlob matches any field containing a Latin combining diacritical
+// mark (U+0300..U+036F) using only leading/trailing wildcards so rare NFD-stored
+// DB values are forwarded to Go for exact folded matching without introducing
+// interior wildcards into query GLOB patterns.
+const nfdCombiningGlob = "*[\u0300-\u036f]*"
+
+// globPatternForFoldedTerm builds a bounded SQLite GLOB pre-filter pattern with
+// ONLY leading and trailing '*' wildcards (no interior '*', preventing
+// exponential GLOB backtracking). Its character classes cover all Unicode
+// case-folded equivalents (including İ->i, K->k, ſ->s, and non-ASCII letters
+// such as Ñ/ñ) and all NFC Vietnamese variants.
+func globPatternForFoldedTerm(folded string) string {
+	var b strings.Builder
+	b.WriteByte('*')
+	count := 0
+	for _, r := range folded {
+		if count >= 64 {
+			break
+		}
+		count++
+		switch r {
+		case 'a':
+			b.WriteString("[aAàáảãạăằắẳẵặâầấẩẫậÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ]")
+		case 'd':
+			b.WriteString("[dDđĐ]")
+		case 'e':
+			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]")
+		case 'i':
+			b.WriteString("[iIİìíỉĩịÌÍỈĨỊ]")
+		case 'k':
+			b.WriteString("[kKK]")
+		case 'o':
+			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]")
+		case 's':
+			b.WriteString("[sSſ]")
+		case 'u':
+			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]")
+		case 'y':
+			b.WriteString("[yYỳýỷỹỵỲÝỶỸỴ]")
+		case '*', '?', '[':
+			b.WriteByte('[')
+			b.WriteRune(r)
+			b.WriteByte(']')
+		default:
+			if r >= 'a' && r <= 'z' {
+				b.WriteByte('[')
+				b.WriteRune(r)
+				b.WriteRune(r - ('a' - 'A'))
+				b.WriteByte(']')
+			} else if next := unicode.SimpleFold(r); next != r {
+				b.WriteByte('[')
+				b.WriteRune(r)
+				for f := next; f != r; f = unicode.SimpleFold(f) {
+					b.WriteRune(f)
+				}
+				b.WriteByte(']')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('*')
+	return b.String()
+}
+
+// scoreSearchRow computes whether a direct query term exactly matches a core
+// identity field (name, model, or alias) and a weighted Best Match relevance
+// score across name, model, aliases, brand, variant, and category.
+// Returns (false, 0) when no field matches.
+func scoreSearchRow(row searchRow, aliases, directTerms, dictTerms []string) (bool, int) {
+	nameScore := bestFieldScore(row.Name, directTerms, dictTerms, 1000, 650, 450)
+	modelScore := bestFieldScore(row.Model, directTerms, dictTerms, 950, 550, 350)
+	brandScore := bestFieldScore(row.Brand, directTerms, dictTerms, 800, 500, 320)
+	variantScore := bestFieldScore(row.VariantName, directTerms, dictTerms, 500, 320, 220)
+	categoryScore := bestFieldScore(row.Category, directTerms, dictTerms, 300, 200, 120)
+
+	aliasScore := 0
+	for _, alias := range aliases {
+		if s := bestFieldScore(alias, directTerms, dictTerms, 900, 550, 380); s > aliasScore {
+			aliasScore = s
+		}
+	}
+
+	exactMatch := nameScore == 1000 || modelScore == 950 || aliasScore == 900
+	return exactMatch, nameScore + modelScore + aliasScore + brandScore + variantScore + categoryScore
+}
+
 func validLocale(s string) bool {
 	switch s {
 	case "en", "zh-TW", "zh-CN", "th", "vi", "ms", "fil":
@@ -141,11 +292,11 @@ func datePtr(s *string) *types.Date {
 func sortSearchRows(rows []searchRow) {
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
-		if a.Exact != b.Exact {
-			return a.Exact < b.Exact
+		if a.ExactMatch != b.ExactMatch {
+			return a.ExactMatch
 		}
-		if a.Direct != b.Direct {
-			return a.Direct < b.Direct
+		if a.Score != b.Score {
+			return a.Score > b.Score
 		}
 		if a.ID != b.ID {
 			return a.ID < b.ID
