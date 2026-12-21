@@ -87,18 +87,40 @@ func (s searchService) SearchProducts(w http.ResponseWriter, r *http.Request, pa
 	})
 }
 
-func buildSearchQuery(db *bun.DB) *bun.SelectQuery {
-	return db.NewSelect().Model((*searchRow)(nil)).
+func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.SelectQuery {
+	foldedTerms := foldUniqueTerms(append([]string{q, normalized}, terms...)...)
+	query := db.NewSelect().Model((*searchRow)(nil)).
 		Join("JOIN variants AS v ON v.product_id=p.id").
 		Join("JOIN offers AS o ON o.variant_id=v.id AND o.hidden=0").
 		Join("JOIN merchants AS m ON m.id=o.merchant_id").
+		Join("LEFT JOIN aliases AS a ON a.product_id=p.id").
 		ColumnExpr("p.id,p.brand,p.name,p.model,p.category,v.id AS variant_id,v.name AS variant_name").
 		Group("p.id", "v.id")
+	if len(foldedTerms) == 0 {
+		return query.Where("1 = 0")
+	}
+	query.WhereGroup("OR", func(qb *bun.SelectQuery) *bun.SelectQuery {
+		first := true
+		for _, term := range foldedTerms {
+			pattern := globPatternForFoldedTerm(term)
+			for _, field := range []string{"p.brand", "p.name", "p.model", "p.category", "v.name", "a.alias"} {
+				condition := field + " GLOB ?"
+				if first {
+					qb = qb.Where(condition, pattern)
+					first = false
+				} else {
+					qb = qb.WhereOr(condition, pattern)
+				}
+			}
+		}
+		return qb
+	})
+	return query
 }
 
 func (s searchService) search(r *http.Request, q, normalized string, terms []string) ([]api.Product, map[string]string, error) {
 	var candidates []searchRow
-	if err := buildSearchQuery(s.db).Scan(r.Context(), &candidates); err != nil {
+	if err := buildSearchQuery(s.db, q, normalized, terms).Scan(r.Context(), &candidates); err != nil {
 		return nil, nil, err
 	}
 	if len(candidates) == 0 {
@@ -136,8 +158,9 @@ func (s searchService) search(r *http.Request, q, normalized string, terms []str
 	dictTerms := foldUniqueTerms(terms...)
 	rows := make([]searchRow, 0, len(candidates))
 	for _, row := range candidates {
-		score := scoreSearchRow(row, allAliases[row.ID], directTerms, dictTerms)
+		exact, score := scoreSearchRow(row, allAliases[row.ID], directTerms, dictTerms)
 		if score > 0 {
+			row.ExactMatch = exact
 			row.Score = score
 			rows = append(rows, row)
 		}

@@ -20,6 +20,7 @@ type searchRow struct {
 	Category      string `bun:"category"`
 	VariantID     string `bun:"variant_id"`
 	VariantName   string `bun:"variant_name"`
+	ExactMatch    bool   `bun:"-"`
 	Score         int    `bun:"-"`
 }
 
@@ -89,17 +90,21 @@ func chineseTerms(query, normalized string, results []api.Product, aliases map[s
 	return terms
 }
 // foldSearchText lowercases Unicode text and strips Vietnamese/Latin diacritics
-// (both NFC precomposed letters and NFD Latin combining marks U+0300..U+036F),
-// leaving non-Latin scripts such as Han and Thai combining marks intact.
+// (NFC precomposed Vietnamese letters and NFD Latin combining marks U+0300..U+036F
+// only when following a Latin letter), leaving non-Latin scripts and standalone
+// combining marks intact.
 func foldSearchText(s string) string {
 	lower := strings.ToLower(s)
 	var b strings.Builder
 	b.Grow(len(lower))
+	prevLatin := false
 	for _, r := range lower {
-		if r >= 0x0300 && r <= 0x036F {
+		if prevLatin && r >= 0x0300 && r <= 0x036F {
 			continue
 		}
-		b.WriteRune(foldVietnameseRune(r))
+		folded := foldVietnameseRune(r)
+		b.WriteRune(folded)
+		prevLatin = folded >= 'a' && folded <= 'z'
 	}
 	return b.String()
 }
@@ -173,10 +178,58 @@ func bestFieldScore(rawField string, directTerms, dictTerms []string, exactW, pr
 	return best
 }
 
-// scoreSearchRow computes a weighted Best Match relevance score across
-// product name, model, cross-language aliases, brand, variant, and category.
-// Returns 0 when no field matches.
-func scoreSearchRow(row searchRow, aliases, directTerms, dictTerms []string) int {
+// globPatternForFoldedTerm builds a bounded SQLite GLOB pre-filter pattern from
+// an already-folded term so diacritic-insensitive Vietnamese and case-insensitive
+// Latin matches happen in SQL without loading the entire Product Index.
+// Callers still verify the full folded term in Go via scoreSearchRow.
+func globPatternForFoldedTerm(folded string) string {
+	var b strings.Builder
+	b.WriteByte('*')
+	count := 0
+	for _, r := range folded {
+		if count >= 64 {
+			break
+		}
+		count++
+		switch r {
+		case 'a':
+			b.WriteString("[aAàáảãạăằắẳẵặâầấẩẫậÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ]")
+		case 'd':
+			b.WriteString("[dDđĐ]")
+		case 'e':
+			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]")
+		case 'i':
+			b.WriteString("[iIìíỉĩịÌÍỈĨỊ]")
+		case 'o':
+			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]")
+		case 'u':
+			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]")
+		case 'y':
+			b.WriteString("[yYỳýỷỹỵỲÝỶỸỴ]")
+		case '*', '?', '[':
+			b.WriteByte('[')
+			b.WriteRune(r)
+			b.WriteByte(']')
+		default:
+			if r >= 'a' && r <= 'z' {
+				b.WriteByte('[')
+				b.WriteRune(r)
+				b.WriteRune(r - ('a' - 'A'))
+				b.WriteByte(']')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('*')
+	return b.String()
+}
+
+// scoreSearchRow computes whether a direct query term exactly matches a core
+// identity field (name, model, or alias) and a weighted Best Match relevance
+// score across name, model, aliases, brand, variant, and category.
+// Returns (false, 0) when no field matches.
+func scoreSearchRow(row searchRow, aliases, directTerms, dictTerms []string) (bool, int) {
 	nameScore := bestFieldScore(row.Name, directTerms, dictTerms, 1000, 650, 450)
 	modelScore := bestFieldScore(row.Model, directTerms, dictTerms, 950, 550, 350)
 	brandScore := bestFieldScore(row.Brand, directTerms, dictTerms, 800, 500, 320)
@@ -190,7 +243,8 @@ func scoreSearchRow(row searchRow, aliases, directTerms, dictTerms []string) int
 		}
 	}
 
-	return nameScore + modelScore + aliasScore + brandScore + variantScore + categoryScore
+	exactMatch := nameScore == 1000 || modelScore == 950 || aliasScore == 900
+	return exactMatch, nameScore + modelScore + aliasScore + brandScore + variantScore + categoryScore
 }
 
 func validLocale(s string) bool {
@@ -220,6 +274,9 @@ func datePtr(s *string) *types.Date {
 func sortSearchRows(rows []searchRow) {
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
+		if a.ExactMatch != b.ExactMatch {
+			return a.ExactMatch
+		}
 		if a.Score != b.Score {
 			return a.Score > b.Score
 		}

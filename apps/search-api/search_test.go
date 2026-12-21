@@ -82,10 +82,10 @@ func TestSearchRowOrderAcrossAliases(t *testing.T) {
 		{ID: "p1", Name: "Another Product", VariantID: "v2", Category: "bánh dứa gift"},
 		{ID: "p2", Name: "Pineapple Cake Box", VariantID: "v1"},
 	}
-	rows[0].Score = scoreSearchRow(rows[0], nil, directTerms, nil)
-	rows[1].Score = scoreSearchRow(rows[1], []string{"pineapple cake", "bánh dứa"}, directTerms, nil)
+	rows[0].ExactMatch, rows[0].Score = scoreSearchRow(rows[0], nil, directTerms, nil)
+	rows[1].ExactMatch, rows[1].Score = scoreSearchRow(rows[1], []string{"pineapple cake", "bánh dứa"}, directTerms, nil)
 	sortSearchRows(rows)
-	if rows[0].ID != "p2" || rows[0].Score <= rows[1].Score {
+	if rows[0].ID != "p2" || !rows[0].ExactMatch || rows[0].Score <= rows[1].Score {
 		t.Fatalf("exact alias match not first: %+v", rows)
 	}
 	if rows[1].ID != "p1" {
@@ -106,9 +106,11 @@ func TestFoldSearchText(t *testing.T) {
 		{"TRÀ", "tra"},
 		// NFD decomposed Vietnamese ("bánh dứa" with combining marks)
 		{"ba\u0301nh du\u031b\u0301a", "banh dua"},
-		// Non-Latin scripts (Han and Thai combining marks) must stay intact
+		// Non-Latin scripts (Han, Thai combining marks, Cyrillic + combining acute) and standalone combining marks stay intact
 		{"鳳梨酥", "鳳梨酥"},
 		{"พายสับปะรด", "พายสับปะรด"},
+		{"я\u0301", "я\u0301"},
+		{"\u0301", "\u0301"},
 	} {
 		if got := foldSearchText(tc.input); got != tc.want {
 			t.Fatalf("foldSearchText(%q)=%q, want %q", tc.input, got, tc.want)
@@ -118,23 +120,40 @@ func TestFoldSearchText(t *testing.T) {
 
 func TestBestMatchWeightedScoring(t *testing.T) {
 	direct := foldUniqueTerms("oolong")
-	exactName := scoreSearchRow(searchRow{Name: "Oolong"}, nil, direct, nil)
-	exactModel := scoreSearchRow(searchRow{Name: "Tea Tin", Model: "Oolong"}, nil, direct, nil)
-	exactAlias := scoreSearchRow(searchRow{Name: "Tea Tin"}, []string{"Oolong"}, direct, nil)
-	exactBrand := scoreSearchRow(searchRow{Brand: "Oolong", Name: "Tea Tin"}, nil, direct, nil)
-	prefixName := scoreSearchRow(searchRow{Name: "Oolong Reserve"}, nil, direct, nil)
-	exactVariant := scoreSearchRow(searchRow{Name: "Tea Tin", VariantName: "Oolong"}, nil, direct, nil)
-	subName := scoreSearchRow(searchRow{Name: "High Mountain Oolong Tea"}, nil, direct, nil)
-	exactCategory := scoreSearchRow(searchRow{Name: "Tea Tin", Category: "oolong"}, nil, direct, nil)
-	dictOnlyName := scoreSearchRow(searchRow{Name: "高山茶"}, nil, foldUniqueTerms("tea"), foldUniqueTerms("茶"))
+	exactNameFlag, exactName := scoreSearchRow(searchRow{Name: "Oolong"}, nil, direct, nil)
+	exactModelFlag, exactModel := scoreSearchRow(searchRow{Name: "Tea Tin", Model: "Oolong"}, nil, direct, nil)
+	exactAliasFlag, exactAlias := scoreSearchRow(searchRow{Name: "Tea Tin"}, []string{"Oolong"}, direct, nil)
+	exactBrandFlag, exactBrand := scoreSearchRow(searchRow{Brand: "Oolong", Name: "Tea Tin"}, nil, direct, nil)
+	_, prefixName := scoreSearchRow(searchRow{Name: "Oolong Reserve"}, nil, direct, nil)
+	_, exactVariant := scoreSearchRow(searchRow{Name: "Tea Tin", VariantName: "Oolong"}, nil, direct, nil)
+	_, subName := scoreSearchRow(searchRow{Name: "High Mountain Oolong Tea"}, nil, direct, nil)
+	_, exactCategory := scoreSearchRow(searchRow{Name: "Tea Tin", Category: "oolong"}, nil, direct, nil)
+	_, dictOnlyName := scoreSearchRow(searchRow{Name: "高山茶"}, nil, foldUniqueTerms("tea"), foldUniqueTerms("茶"))
 
+	if !exactNameFlag || !exactModelFlag || !exactAliasFlag || exactBrandFlag {
+		t.Fatalf("unexpected exact flags: name=%v model=%v alias=%v brand=%v", exactNameFlag, exactModelFlag, exactAliasFlag, exactBrandFlag)
+	}
 	if !(exactName > exactModel && exactModel > exactAlias && exactAlias > exactBrand && exactBrand > prefixName && prefixName > exactVariant && exactVariant > subName && subName > exactCategory && exactCategory > dictOnlyName && dictOnlyName > 0) {
 		t.Fatalf("unexpected weight hierarchy: name=%d model=%d alias=%d brand=%d prefixName=%d variant=%d subName=%d category=%d dictOnly=%d",
 			exactName, exactModel, exactAlias, exactBrand, prefixName, exactVariant, subName, exactCategory, dictOnlyName)
 	}
 
+	// Cross-field competition: an exact name match must rank ahead of a broad multi-field prefix match even if the broad sum is higher.
+	broadExact, broadScore := scoreSearchRow(searchRow{Brand: "Oolong Reserve", Name: "Oolong Reserve"}, nil, direct, nil)
+	if broadExact || broadScore <= exactName {
+		t.Fatalf("expected broad multi-field prefix to be non-exact with higher raw sum, got exact=%v score=%d (exactName=%d)", broadExact, broadScore, exactName)
+	}
+	competing := []searchRow{
+		{ID: "p-broad", Brand: "Oolong Reserve", Name: "Oolong Reserve", VariantID: "v1", ExactMatch: broadExact, Score: broadScore},
+		{ID: "p-exact", Name: "Oolong", VariantID: "v1", ExactMatch: exactNameFlag, Score: exactName},
+	}
+	sortSearchRows(competing)
+	if competing[0].ID != "p-exact" {
+		t.Fatalf("exact match must outrank multi-field broad match: %+v", competing)
+	}
+
 	// Multiple matching aliases on one product must not stack to beat a single exact alias.
-	multiAliasSub := scoreSearchRow(searchRow{Name: "Gift Box"}, []string{"taiwan oolong", "alishan oolong", "high oolong"}, direct, nil)
+	_, multiAliasSub := scoreSearchRow(searchRow{Name: "Gift Box"}, []string{"taiwan oolong", "alishan oolong", "high oolong"}, direct, nil)
 	if multiAliasSub >= exactAlias {
 		t.Fatalf("multiple substring aliases (%d) must not outrank exact alias (%d)", multiAliasSub, exactAlias)
 	}
@@ -214,7 +233,7 @@ func TestS2TWConverter(t *testing.T) {
 
 func TestBuildSearchQuerySQL(t *testing.T) {
 	db := bun.NewDB(nil, sqlitedialect.New())
-	sqlStr := buildSearchQuery(db).String()
+	sqlStr := buildSearchQuery(db, "banh dua", "banh dua", nil).String()
 	if strings.Contains(sqlStr, "platform_operated") {
 		t.Fatalf("search query must not filter platform_operated: %s", sqlStr)
 	}
@@ -223,6 +242,9 @@ func TestBuildSearchQuerySQL(t *testing.T) {
 	}
 	if !strings.Contains(sqlStr, "p.category") {
 		t.Fatalf("search query must select p.category for Best Match scoring: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "WHERE ") || !strings.Contains(sqlStr, " GLOB ") {
+		t.Fatalf("search query must push candidate filtering into SQL WHERE GLOB: %s", sqlStr)
 	}
 }
 
@@ -400,10 +422,11 @@ func TestSearchProductsAPI(t *testing.T) {
 				VariantID:   p.id + "-v1",
 				VariantName: p.variant,
 			}
-			score := scoreSearchRow(row, p.aliases, directTerms, foldedDict)
+			exact, score := scoreSearchRow(row, p.aliases, directTerms, foldedDict)
 			if score == 0 {
 				continue
 			}
+			row.ExactMatch = exact
 			row.Score = score
 			rows = append(rows, row)
 		}
@@ -607,5 +630,14 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 	r710 := callAPI("r710", "en")
 	if len(r710.Results) != 1 || r710.Results[0].Id != "sugar-r710-gift-set" {
 		t.Fatalf("r710 results=%+v", r710.Results)
+	}
+
+	// 6. SQL pre-filter returns 0 candidate rows for a zero-result query (no full-index load).
+	var zeroCandidates []searchRow
+	if err := buildSearchQuery(bun.NewDB(sqlDB, sqlitedialect.New()), "zzzz-no-match", "zzzz-no-match", nil).Scan(t.Context(), &zeroCandidates); err != nil {
+		t.Fatalf("zero-result SQL pre-filter failed: %v", err)
+	}
+	if len(zeroCandidates) != 0 {
+		t.Fatalf("expected SQL pre-filter to return 0 rows on non-matching query, got %d", len(zeroCandidates))
 	}
 }
