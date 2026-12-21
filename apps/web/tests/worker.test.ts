@@ -691,6 +691,8 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     fxDate,
     fxAgeSeconds: 120,
   };
+  let healthCalls = 0;
+  let healthSequence: Array<{ status: number; body: HealthResponse }> | null = null;
   const server = createServer((request, res) => {
     const path = (request.url ?? '/').split('?', 1)[0];
     if (path === '/') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<title>TaiwanHaul</title>'); return; }
@@ -698,7 +700,13 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     if (path === '/robots.txt') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('User-agent: *\n'); return; }
     if (path === '/llms.txt') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('# TaiwanHaul\n'); return; }
     if (path === '/assets/fonts/TwemojiCountryFlags.woff2') { res.writeHead(200, { 'Content-Type': 'font/woff2' }); res.end('wOF2mock'); return; }
-    if (path === '/api/health') { res.writeHead(healthStatus, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(healthBody)); return; }
+    if (path === '/api/health') {
+      const next = healthSequence ? healthSequence[Math.min(healthCalls, healthSequence.length - 1)] : { status: healthStatus, body: healthBody };
+      healthCalls += 1;
+      res.writeHead(next.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(next.body));
+      return;
+    }
     if (path === '/api/search') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"results":[]}'); return; }
     if (path === '/api/contact') { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end('{"ok":false,"error":"validation","fields":{}}'); return; }
     res.writeHead(404); res.end();
@@ -731,16 +739,26 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     const degraded = await runSmoke(TEST_SHA);
     assert.equal(degraded.status, 0, degraded.stdout + degraded.stderr);
 
-    // 3. SHA mismatch -> fail
-    const badSha = await runSmoke('deadbeefdeadbeefdeadbeefdeadbeefdeadbeef');
+    // 3. SHA mismatch after retries exhausted -> fail
+    healthCalls = 0;
+    const badSha = await runSmoke('deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', {
+      SMOKE_HEALTH_RETRIES: '2',
+      SMOKE_HEALTH_RETRY_DELAY: '0',
+    });
     assert.notEqual(badSha.status, 0);
+    assert.equal(healthCalls, 3);
     assert.match(badSha.stdout, /FAIL \/api\/health/);
 
-    // 4. D1 failure (503) -> fail
+    // 4. D1 failure (503) -> fails immediately without retrying
+    healthCalls = 0;
     healthStatus = 503;
     healthBody = { status: 'unhealthy', sha: TEST_SHA, checks: { d1: 'error', fx: 'unknown' }, fxDate: null, fxAgeSeconds: null };
-    const d1Down = await runSmoke(TEST_SHA);
+    const d1Down = await runSmoke(TEST_SHA, {
+      SMOKE_HEALTH_RETRIES: '3',
+      SMOKE_HEALTH_RETRY_DELAY: '0',
+    });
     assert.notEqual(d1Down.status, 0);
+    assert.equal(healthCalls, 1);
     assert.match(d1Down.stdout, /FAIL \/api\/health/);
 
     // 5. Legacy pre-#70 Worker (404 /api/health) with SMOKE_SKIP_HEALTH=1 -> pass without claiming SHA check
@@ -756,6 +774,30 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     // 7. Invalid SMOKE_SKIP_HEALTH value -> usage error (exit 2)
     const badSkip = await runSmoke(undefined, { SMOKE_SKIP_HEALTH: 'yes' });
     assert.equal(badSkip.status, 2);
+
+    // 8. Transient stale SHA during edge propagation -> retries and passes once target SHA appears
+    const staleSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    healthCalls = 0;
+    healthSequence = [
+      { status: 200, body: { status: 'ok', sha: staleSha, checks: { d1: 'ok', fx: 'ok' }, fxDate, fxAgeSeconds: 120 } },
+      { status: 200, body: { status: 'ok', sha: staleSha, checks: { d1: 'ok', fx: 'ok' }, fxDate, fxAgeSeconds: 120 } },
+      { status: 200, body: { status: 'ok', sha: TEST_SHA, checks: { d1: 'ok', fx: 'ok' }, fxDate, fxAgeSeconds: 120 } },
+    ];
+    const propagated = await runSmoke(TEST_SHA, {
+      SMOKE_HEALTH_RETRIES: '3',
+      SMOKE_HEALTH_RETRY_DELAY: '0',
+    });
+    healthSequence = null;
+    assert.equal(propagated.status, 0, propagated.stdout + propagated.stderr);
+    assert.equal(healthCalls, 3);
+    assert.match(propagated.stdout, /wait \/api\/health: sha=a{40}/);
+    assert.match(propagated.stdout, new RegExp(`ok   /api/health \\(ok, sha=${TEST_SHA}\\)`));
+
+    // 9. Invalid SMOKE_HEALTH_RETRIES / SMOKE_HEALTH_RETRY_DELAY -> usage error (exit 2)
+    const badRetries = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: '-1' });
+    assert.equal(badRetries.status, 2);
+    const badDelay = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRY_DELAY: 'fast' });
+    assert.equal(badDelay.status, 2);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

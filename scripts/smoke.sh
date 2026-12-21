@@ -19,6 +19,16 @@ if [[ $skip_health == 1 && -n $expected_sha ]]; then
   echo "usage: SMOKE_SKIP_HEALTH=1 cannot be combined with expected-sha (legacy pre-#70 Workers do not expose /api/health SHA)" >&2
   exit 2
 fi
+health_retries=${SMOKE_HEALTH_RETRIES:-6}
+health_retry_delay=${SMOKE_HEALTH_RETRY_DELAY:-2}
+if ! [[ $health_retries =~ ^[0-9]+$ ]]; then
+  echo "usage: SMOKE_HEALTH_RETRIES must be a non-negative integer (got: $health_retries)" >&2
+  exit 2
+fi
+if ! [[ $health_retry_delay =~ ^[0-9]+$ ]]; then
+  echo "usage: SMOKE_HEALTH_RETRY_DELAY must be a non-negative integer (got: $health_retry_delay)" >&2
+  exit 2
+fi
 body=$(mktemp)
 fail=0
 
@@ -45,23 +55,36 @@ check font              200 '^wOF2'                    "$base/assets/fonts/Twemo
 if [[ $skip_health == 1 ]]; then
   echo "skip /api/health (SMOKE_SKIP_HEALTH=1 legacy mode; SHA not verified via /api/health)"
 else
-  meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/health") || meta=curl-error
-  type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
-  if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
-    && jq -se --arg want_sha "$expected_sha" '
-      length == 1
-      and (.[0].status == "ok" or .[0].status == "degraded")
-      and .[0].checks.d1 == "ok"
-      and (.[0].sha | type == "string" and length > 0 and . != "unknown")
-      and ($want_sha == "" or .[0].sha == $want_sha)
-    ' "$body" >/dev/null 2>&1; then
-    health_status=$(jq -r '.status' "$body")
-    health_sha=$(jq -r '.sha' "$body")
-    echo "ok   /api/health ($health_status, sha=$health_sha)"
-  else
+  attempt=0
+  while true; do
+    meta=$(curl -sS --max-time 20 -o "$body" -w '%{http_code} %{content_type}' "$base/api/health") || meta=curl-error
+    type=${meta#* }; type=$(tr '[:upper:]' '[:lower:]' <<<"${type%%;*}")
+    if [[ ${meta%% *} == 200 && $type =~ ^[[:space:]]*application/json[[:space:]]*$ ]] \
+      && jq -se '
+        length == 1
+        and (.[0].status == "ok" or .[0].status == "degraded")
+        and .[0].checks.d1 == "ok"
+        and (.[0].sha | type == "string" and length > 0 and . != "unknown")
+      ' "$body" >/dev/null 2>&1; then
+      health_status=$(jq -r '.status' "$body")
+      health_sha=$(jq -r '.sha' "$body")
+      if [[ -z $expected_sha || $health_sha == "$expected_sha" ]]; then
+        echo "ok   /api/health ($health_status, sha=$health_sha)"
+        break
+      fi
+      if (( attempt < health_retries )); then
+        attempt=$((attempt + 1))
+        echo "wait /api/health: sha=$health_sha, want $expected_sha (retry $attempt/$health_retries in ${health_retry_delay}s)"
+        if (( health_retry_delay > 0 )); then
+          sleep "$health_retry_delay"
+        fi
+        continue
+      fi
+    fi
     echo "FAIL /api/health: got $meta, body=$(cat "$body"), want 200 application/json with d1=ok, status=ok|degraded${expected_sha:+, sha=$expected_sha}"
     fail=1
-  fi
+    break
+  done
 fi
 # Search: parse the JSON; set SMOKE_REQUIRE_NONEMPTY=1 post-cutover to require non-empty results.
 # Default (0) accepts [] so pre-cutover staging and rollback runs do not fail on an unseeded index.
