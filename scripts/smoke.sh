@@ -21,12 +21,12 @@ if [[ $skip_health == 1 && -n $expected_sha ]]; then
 fi
 health_retries=${SMOKE_HEALTH_RETRIES:-6}
 health_retry_delay=${SMOKE_HEALTH_RETRY_DELAY:-2}
-if ! [[ $health_retries =~ ^[0-9]+$ ]]; then
-  echo "usage: SMOKE_HEALTH_RETRIES must be a non-negative integer (got: $health_retries)" >&2
+if ! [[ $health_retries =~ ^(0|[1-9][0-9]?)$ ]] || (( health_retries > 60 )); then
+  echo "usage: SMOKE_HEALTH_RETRIES must be an integer 0..60 (got: $health_retries)" >&2
   exit 2
 fi
-if ! [[ $health_retry_delay =~ ^[0-9]+$ ]]; then
-  echo "usage: SMOKE_HEALTH_RETRY_DELAY must be a non-negative integer (got: $health_retry_delay)" >&2
+if ! [[ $health_retry_delay =~ ^(0|[1-9][0-9]?)$ ]] || (( health_retry_delay > 60 )); then
+  echo "usage: SMOKE_HEALTH_RETRY_DELAY must be an integer 0..60 (got: $health_retry_delay)" >&2
   exit 2
 fi
 body=$(mktemp)

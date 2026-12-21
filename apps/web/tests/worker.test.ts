@@ -693,6 +693,7 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
   };
   let healthCalls = 0;
   let healthSequence: Array<{ status: number; body: HealthResponse }> | null = null;
+  let healthRawResponse: { status: number; contentType: string; body: string } | null = null;
   const server = createServer((request, res) => {
     const path = (request.url ?? '/').split('?', 1)[0];
     if (path === '/') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<title>TaiwanHaul</title>'); return; }
@@ -701,8 +702,13 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     if (path === '/llms.txt') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('# TaiwanHaul\n'); return; }
     if (path === '/assets/fonts/TwemojiCountryFlags.woff2') { res.writeHead(200, { 'Content-Type': 'font/woff2' }); res.end('wOF2mock'); return; }
     if (path === '/api/health') {
-      const next = healthSequence ? healthSequence[Math.min(healthCalls, healthSequence.length - 1)] : { status: healthStatus, body: healthBody };
       healthCalls += 1;
+      if (healthRawResponse) {
+        res.writeHead(healthRawResponse.status, { 'Content-Type': healthRawResponse.contentType });
+        res.end(healthRawResponse.body);
+        return;
+      }
+      const next = healthSequence ? healthSequence[Math.min(healthCalls - 1, healthSequence.length - 1)] : { status: healthStatus, body: healthBody };
       res.writeHead(next.status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(next.body));
       return;
@@ -793,11 +799,34 @@ test('scripts/smoke.sh passes on healthy/degraded-FX and fails on SHA mismatch o
     assert.match(propagated.stdout, /wait \/api\/health: sha=a{40}/);
     assert.match(propagated.stdout, new RegExp(`ok   /api/health \\(ok, sha=${TEST_SHA}\\)`));
 
-    // 9. Invalid SMOKE_HEALTH_RETRIES / SMOKE_HEALTH_RETRY_DELAY -> usage error (exit 2)
-    const badRetries = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: '-1' });
-    assert.equal(badRetries.status, 2);
-    const badDelay = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRY_DELAY: 'fast' });
-    assert.equal(badDelay.status, 2);
+    // 9. Invalid SMOKE_HEALTH_RETRIES / SMOKE_HEALTH_RETRY_DELAY (negative, leading zero, out of range, overflow, non-numeric) -> usage error (exit 2)
+    for (const bad of ['-1', '08', '61', '99999999999999999999', 'fast']) {
+      const badRetries = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: bad });
+      assert.equal(badRetries.status, 2, `expected exit 2 for SMOKE_HEALTH_RETRIES=${bad}`);
+      const badDelay = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRY_DELAY: bad });
+      assert.equal(badDelay.status, 2, `expected exit 2 for SMOKE_HEALTH_RETRY_DELAY=${bad}`);
+    }
+
+    // 10. Non-propagation health failures (HTML fallback, malformed JSON, unknown SHA) -> fail immediately without retrying
+    healthCalls = 0;
+    healthRawResponse = { status: 200, contentType: 'text/html', body: '<title>TaiwanHaul</title>' };
+    const htmlFallback = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: '3', SMOKE_HEALTH_RETRY_DELAY: '0' });
+    assert.notEqual(htmlFallback.status, 0);
+    assert.equal(healthCalls, 1);
+
+    healthCalls = 0;
+    healthRawResponse = { status: 200, contentType: 'application/json', body: '{malformed' };
+    const malformedJson = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: '3', SMOKE_HEALTH_RETRY_DELAY: '0' });
+    assert.notEqual(malformedJson.status, 0);
+    assert.equal(healthCalls, 1);
+
+    healthRawResponse = null;
+    healthCalls = 0;
+    healthStatus = 200;
+    healthBody = { status: 'ok', sha: 'unknown', checks: { d1: 'ok', fx: 'ok' }, fxDate, fxAgeSeconds: 120 };
+    const unknownSha = await runSmoke(TEST_SHA, { SMOKE_HEALTH_RETRIES: '3', SMOKE_HEALTH_RETRY_DELAY: '0' });
+    assert.notEqual(unknownSha.status, 0);
+    assert.equal(healthCalls, 1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
