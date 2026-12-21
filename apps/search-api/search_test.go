@@ -633,22 +633,25 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 		t.Fatalf("r710 results=%+v", r710.Results)
 	}
 
-	// 6. NFD Vietnamese stored in DB + non-ASCII case-insensitive letters ("İ", "K", "Ñ"/"ñ") must match end-to-end.
+	// 6. NFD Vietnamese, non-ASCII case-insensitive letters ("İ", "K", "Ñ"/"ñ"), and literal GLOB metacharacters ("*", "?", "[") must match end-to-end.
 	if _, err := sqlDB.Exec(`
 		INSERT INTO products (id, brand, name, model, category) VALUES
 			('nfd-vi-prod', 'NFD Bakery', 'ba` + "\u0301" + `nh mi` + "\u0300" + `', '', 'food'),
 			('unicode-special-prod', 'EspaÑa Co', 'İstanbK PiÑa', '', 'food'),
+			('glob-meta-prod', 'Meta Co', 'Gift*Box?[1]', '', 'food'),
 			('long-repeat-prod', 'Repeat Co', '` + strings.Repeat("a", 500) + `', '', 'food');
 		INSERT INTO variants (id, product_id, name) VALUES
 			('nfd-vi-v1', 'nfd-vi-prod', 'Single'),
 			('unicode-special-v1', 'unicode-special-prod', 'Single'),
+			('glob-meta-v1', 'glob-meta-prod', 'Single'),
 			('long-repeat-v1', 'long-repeat-prod', 'Single');
 		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
 			('nfd-vi-o1', 'nfd-vi-v1', 'sugar-official', 'https://example.com/nfd', 100, '2026-12-16', 0),
 			('unicode-special-o1', 'unicode-special-v1', 'sugar-official', 'https://example.com/special', 100, '2026-12-16', 0),
+			('glob-meta-o1', 'glob-meta-v1', 'sugar-official', 'https://example.com/meta', 100, '2026-12-16', 0),
 			('long-repeat-o1', 'long-repeat-v1', 'sugar-official', 'https://example.com/repeat', 100, '2026-12-16', 0);
 	`); err != nil {
-		t.Fatalf("seed NFD, Unicode special, and long-repeat fixtures: %v", err)
+		t.Fatalf("seed NFD, Unicode special, metacharacter, and long-repeat fixtures: %v", err)
 	}
 	for _, q := range []string{"banh mi", "bánh mì", "ba\u0301nh mi\u0300"} {
 		resp := callAPI(q, "vi")
@@ -662,20 +665,42 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 			t.Fatalf("special Unicode query %q returned %+v, want unicode-special-prod", q, resp.Results)
 		}
 	}
-
-	// 7. Deterministic no-backtracking check: GLOB pattern has ONLY leading/trailing '*' (never interior '*'),
-	// and an adversarial repeated-character query with non-matching tail returns 0 results.
-	advQuery := strings.Repeat("a", 60) + "z"
-	advPattern := globPatternForFoldedTerm(foldSearchText(advQuery))
-	if !strings.HasPrefix(advPattern, "*") || !strings.HasSuffix(advPattern, "*") || strings.Count(advPattern, "*") != 2 {
-		t.Fatalf("GLOB pattern must contain only leading/trailing '*': %s", advPattern)
+	metaResp := callAPI("gift*box?[1]", "en")
+	if len(metaResp.Results) != 1 || metaResp.Results[0].Id != "glob-meta-prod" {
+		t.Fatalf("GLOB metacharacter query returned %+v, want glob-meta-prod", metaResp.Results)
 	}
-	adv := callAPI(advQuery, "en")
+
+	// 7. Deterministic D1 GLOB byte-length (< 50-byte D1 limit) & no-unescaped-interior-wildcard checks.
+	const d1MaxLikePatternBytes = 50
+	if len(nfdCombiningGlob) > 40 || len(nfdCombiningGlob) >= d1MaxLikePatternBytes {
+		t.Fatalf("nfdCombiningGlob length=%d must be <= 40 and < D1 limit %d", len(nfdCombiningGlob), d1MaxLikePatternBytes)
+	}
+	for _, sample := range []string{"pineapple cake", "banh dua", "gift*box?[1]", strings.Repeat("a", 200), strings.Repeat("鳳", 200), strings.Repeat("a", 60) + "z"} {
+		pat := globPatternForFoldedTerm(foldSearchText(sample))
+		if len(pat) > 40 || len(pat) >= d1MaxLikePatternBytes {
+			t.Fatalf("GLOB pattern for %q is %d bytes (must be <= 40 and < D1 limit %d): %s", sample, len(pat), d1MaxLikePatternBytes, pat)
+		}
+		if !strings.HasPrefix(pat, "*") || !strings.HasSuffix(pat, "*") {
+			t.Fatalf("GLOB pattern must start and end with '*': %s", pat)
+		}
+		interior := strings.ReplaceAll(pat[1:len(pat)-1], "[*]", "")
+		if strings.Contains(interior, "*") {
+			t.Fatalf("GLOB pattern must not contain unescaped interior '*': %s", pat)
+		}
+	}
+	adv := callAPI(strings.Repeat("a", 60)+"z", "en")
 	if len(adv.Results) != 0 {
 		t.Fatalf("expected 0 results for adversarial query, got %+v", adv.Results)
 	}
 
-	// 8. Exhaustive Unicode invariant: every rune folded by foldSearchText must be covered by globPatternForFoldedTerm.
+	// 8. SQLite-executed GLOB checks for representative NFC/Unicode/metacharacter runes + exhaustive Unicode table invariant.
+	for _, r := range []rune{'a', 'á', 'đ', 'İ', 'K', 'ſ', 'Ñ', 'ñ', '鳳', 'พ', '*', '?', '['} {
+		pat := globPatternForFoldedTerm(foldSearchText(string(r)))
+		var matched int
+		if err := sqlDB.QueryRow("SELECT ? GLOB ?", string(r), pat).Scan(&matched); err != nil || matched != 1 {
+			t.Fatalf("SQLite GLOB failed for rune %U (%q) with pattern %q: matched=%d err=%v", r, string(r), pat, matched, err)
+		}
+	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
 		if !unicode.IsPrint(r) || r == '*' || r == '?' || r == '[' {
 			continue
@@ -685,7 +710,7 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 			continue
 		}
 		pat := globPatternForFoldedTerm(folded)
-		if !strings.ContainsRune(pat, r) {
+		if pat != "*?*" && !strings.ContainsRune(pat, r) {
 			t.Fatalf("globPatternForFoldedTerm(%q) = %q does not cover rune %U (%q)", folded, pat, r, string(r))
 		}
 	}
