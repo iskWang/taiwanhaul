@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
 	"github.com/uptrace/bun"
@@ -632,19 +633,22 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 		t.Fatalf("r710 results=%+v", r710.Results)
 	}
 
-	// 6. NFD Vietnamese stored in DB + non-ASCII uppercase ("Ñ") stored in DB must match end-to-end.
+	// 6. NFD Vietnamese stored in DB + non-ASCII special letters ("İ", "K", "Ñ") must match end-to-end.
 	if _, err := sqlDB.Exec(`
 		INSERT INTO products (id, brand, name, model, category) VALUES
 			('nfd-vi-prod', 'NFD Bakery', 'ba` + "\u0301" + `nh mi` + "\u0300" + `', '', 'food'),
-			('unicode-upper-prod', 'EspaÑa Co', 'PiÑa Cake', '', 'food');
+			('unicode-special-prod', 'EspaÑa Co', 'İstanbK PiÑa', '', 'food'),
+			('long-repeat-prod', 'Repeat Co', '` + strings.Repeat("a", 500) + `', '', 'food');
 		INSERT INTO variants (id, product_id, name) VALUES
 			('nfd-vi-v1', 'nfd-vi-prod', 'Single'),
-			('unicode-upper-v1', 'unicode-upper-prod', 'Single');
+			('unicode-special-v1', 'unicode-special-prod', 'Single'),
+			('long-repeat-v1', 'long-repeat-prod', 'Single');
 		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
 			('nfd-vi-o1', 'nfd-vi-v1', 'sugar-official', 'https://example.com/nfd', 100, '2026-12-16', 0),
-			('unicode-upper-o1', 'unicode-upper-v1', 'sugar-official', 'https://example.com/pina', 100, '2026-12-16', 0);
+			('unicode-special-o1', 'unicode-special-v1', 'sugar-official', 'https://example.com/special', 100, '2026-12-16', 0),
+			('long-repeat-o1', 'long-repeat-v1', 'sugar-official', 'https://example.com/repeat', 100, '2026-12-16', 0);
 	`); err != nil {
-		t.Fatalf("seed NFD and Unicode uppercase fixtures: %v", err)
+		t.Fatalf("seed NFD, Unicode special, and long-repeat fixtures: %v", err)
 	}
 	for _, q := range []string{"banh mi", "bánh mì", "ba\u0301nh mi\u0300"} {
 		resp := callAPI(q, "vi")
@@ -652,19 +656,31 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 			t.Fatalf("NFD DB query %q returned %+v, want nfd-vi-prod", q, resp.Results)
 		}
 	}
-	for _, q := range []string{"PiÑa", "piña", "PIÑA"} {
+	for _, q := range []string{"İstanbK", "PiÑa"} {
 		resp := callAPI(q, "en")
-		if len(resp.Results) != 1 || resp.Results[0].Id != "unicode-upper-prod" {
-			t.Fatalf("non-ASCII uppercase query %q returned %+v, want unicode-upper-prod", q, resp.Results)
+		if len(resp.Results) != 1 || resp.Results[0].Id != "unicode-special-prod" {
+			t.Fatalf("special Unicode query %q returned %+v, want unicode-special-prod", q, resp.Results)
 		}
 	}
 
-	// 7. SQL pre-filter returns 0 candidate rows for a zero-result query (avoids transferring non-matching rows/aliases into Go).
+	// 7. Adversarial repeated-character query with non-matching tail against a 500-char field must finish quickly (no GLOB backtracking).
+	start := time.Now()
+	adv := callAPI(strings.Repeat("a", 60)+"z", "en")
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("adversarial repeated-char query took %v (possible GLOB backtracking)", elapsed)
+	}
+	if len(adv.Results) != 0 {
+		t.Fatalf("expected 0 results for adversarial query, got %+v", adv.Results)
+	}
+
+	// 8. SQL pre-filter returns only the rare NFD row (0 NFC rows) for a zero-result query, and Go rejects it.
 	var zeroCandidates []searchRow
 	if err := buildSearchQuery(bun.NewDB(sqlDB, sqlitedialect.New()), "zzzz-no-match", "zzzz-no-match", nil).Scan(t.Context(), &zeroCandidates); err != nil {
 		t.Fatalf("zero-result SQL pre-filter failed: %v", err)
 	}
-	if len(zeroCandidates) != 0 {
-		t.Fatalf("expected SQL pre-filter to return 0 rows on non-matching query, got %d", len(zeroCandidates))
+	for _, c := range zeroCandidates {
+		if c.ID != "nfd-vi-prod" {
+			t.Fatalf("unexpected NFC candidate %q returned for non-matching query", c.ID)
+		}
 	}
 }

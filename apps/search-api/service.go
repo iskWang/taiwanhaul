@@ -100,10 +100,11 @@ func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.Sel
 		return query.Where("1 = 0")
 	}
 	query.WhereGroup("OR", func(qb *bun.SelectQuery) *bun.SelectQuery {
+		fields := []string{"p.brand", "p.name", "p.model", "p.category", "v.name", "a.alias"}
 		first := true
 		for _, term := range foldedTerms {
 			pattern := globPatternForFoldedTerm(term)
-			for _, field := range []string{"p.brand", "p.name", "p.model", "p.category", "v.name", "a.alias"} {
+			for _, field := range fields {
 				condition := field + " GLOB ?"
 				if first {
 					qb = qb.Where(condition, pattern)
@@ -112,6 +113,9 @@ func buildSearchQuery(db *bun.DB, q, normalized string, terms []string) *bun.Sel
 					qb = qb.WhereOr(condition, pattern)
 				}
 			}
+		}
+		for _, field := range fields {
+			qb = qb.WhereOr(field+" GLOB ?", nfdCombiningGlob)
 		}
 		return qb
 	})
