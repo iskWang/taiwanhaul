@@ -632,7 +632,34 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 		t.Fatalf("r710 results=%+v", r710.Results)
 	}
 
-	// 6. SQL pre-filter returns 0 candidate rows for a zero-result query (no full-index load).
+	// 6. NFD Vietnamese stored in DB + non-ASCII uppercase ("Ñ") stored in DB must match end-to-end.
+	if _, err := sqlDB.Exec(`
+		INSERT INTO products (id, brand, name, model, category) VALUES
+			('nfd-vi-prod', 'NFD Bakery', 'ba` + "\u0301" + `nh mi` + "\u0300" + `', '', 'food'),
+			('unicode-upper-prod', 'EspaÑa Co', 'PiÑa Cake', '', 'food');
+		INSERT INTO variants (id, product_id, name) VALUES
+			('nfd-vi-v1', 'nfd-vi-prod', 'Single'),
+			('unicode-upper-v1', 'unicode-upper-prod', 'Single');
+		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+			('nfd-vi-o1', 'nfd-vi-v1', 'sugar-official', 'https://example.com/nfd', 100, '2026-12-16', 0),
+			('unicode-upper-o1', 'unicode-upper-v1', 'sugar-official', 'https://example.com/pina', 100, '2026-12-16', 0);
+	`); err != nil {
+		t.Fatalf("seed NFD and Unicode uppercase fixtures: %v", err)
+	}
+	for _, q := range []string{"banh mi", "bánh mì", "ba\u0301nh mi\u0300"} {
+		resp := callAPI(q, "vi")
+		if len(resp.Results) != 1 || resp.Results[0].Id != "nfd-vi-prod" {
+			t.Fatalf("NFD DB query %q returned %+v, want nfd-vi-prod", q, resp.Results)
+		}
+	}
+	for _, q := range []string{"PiÑa", "piña", "PIÑA"} {
+		resp := callAPI(q, "en")
+		if len(resp.Results) != 1 || resp.Results[0].Id != "unicode-upper-prod" {
+			t.Fatalf("non-ASCII uppercase query %q returned %+v, want unicode-upper-prod", q, resp.Results)
+		}
+	}
+
+	// 7. SQL pre-filter returns 0 candidate rows for a zero-result query (avoids transferring non-matching rows/aliases into Go).
 	var zeroCandidates []searchRow
 	if err := buildSearchQuery(bun.NewDB(sqlDB, sqlitedialect.New()), "zzzz-no-match", "zzzz-no-match", nil).Scan(t.Context(), &zeroCandidates); err != nil {
 		t.Fatalf("zero-result SQL pre-filter failed: %v", err)

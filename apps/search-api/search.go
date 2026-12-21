@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
@@ -178,10 +179,11 @@ func bestFieldScore(rawField string, directTerms, dictTerms []string, exactW, pr
 	return best
 }
 
-// globPatternForFoldedTerm builds a bounded SQLite GLOB pre-filter pattern from
-// an already-folded term so diacritic-insensitive Vietnamese and case-insensitive
-// Latin matches happen in SQL without loading the entire Product Index.
-// Callers still verify the full folded term in Go via scoreSearchRow.
+// globPatternForFoldedTerm builds a bounded, conservative SQLite GLOB superset
+// pattern from an already-folded term so diacritic-insensitive Vietnamese (NFC
+// and NFD in DB fields) and case-insensitive Unicode matches are pre-filtered
+// in SQL without transferring non-matching rows into Go. Callers still verify
+// the exact contiguous folded match in Go via scoreSearchRow.
 func globPatternForFoldedTerm(folded string) string {
 	var b strings.Builder
 	b.WriteByte('*')
@@ -193,19 +195,19 @@ func globPatternForFoldedTerm(folded string) string {
 		count++
 		switch r {
 		case 'a':
-			b.WriteString("[aAàáảãạăằắẳẵặâầấẩẫậÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ]")
+			b.WriteString("[aAàáảãạăằắẳẵặâầấẩẫậÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ]*")
 		case 'd':
-			b.WriteString("[dDđĐ]")
+			b.WriteString("[dDđĐ]*")
 		case 'e':
-			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]")
+			b.WriteString("[eEèéẻẽẹêềếểễệÈÉẺẼẸÊỀẾỂỄỆ]*")
 		case 'i':
-			b.WriteString("[iIìíỉĩịÌÍỈĨỊ]")
+			b.WriteString("[iIìíỉĩịÌÍỈĨỊ]*")
 		case 'o':
-			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]")
+			b.WriteString("[oOòóỏõọôồốổỗộơờớởỡợÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ]*")
 		case 'u':
-			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]")
+			b.WriteString("[uUùúủũụưừứửữựÙÚỦŨỤƯỪỨỬỮỰ]*")
 		case 'y':
-			b.WriteString("[yYỳýỷỹỵỲÝỶỸỴ]")
+			b.WriteString("[yYỳýỷỹỵỲÝỶỸỴ]*")
 		case '*', '?', '[':
 			b.WriteByte('[')
 			b.WriteRune(r)
@@ -215,13 +217,22 @@ func globPatternForFoldedTerm(folded string) string {
 				b.WriteByte('[')
 				b.WriteRune(r)
 				b.WriteRune(r - ('a' - 'A'))
+				b.WriteString("]*")
+			} else if next := unicode.SimpleFold(r); next != r {
+				b.WriteByte('[')
+				b.WriteRune(r)
+				for f := next; f != r; f = unicode.SimpleFold(f) {
+					b.WriteRune(f)
+				}
 				b.WriteByte(']')
 			} else {
 				b.WriteRune(r)
 			}
 		}
 	}
-	b.WriteByte('*')
+	if !strings.HasSuffix(b.String(), "*") {
+		b.WriteByte('*')
+	}
 	return b.String()
 }
 
