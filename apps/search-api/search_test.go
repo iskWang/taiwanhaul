@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/iskWang/taiwanhaul/apps/search-api/api"
 	"github.com/uptrace/bun"
@@ -39,6 +40,12 @@ func TestDictionaryAndSearchTerms(t *testing.T) {
 	dictionary := parseTerms("tea 茶\ntrà 茶\ngift 伴手禮\n")
 	if got := dictionaryTerms("TEA gift", dictionary); !reflect.DeepEqual(got, []string{"茶", "伴手禮"}) {
 		t.Fatalf("dictionaryTerms=%v", got)
+	}
+	if got := dictionaryTerms("tra", dictionary); !reflect.DeepEqual(got, []string{"茶"}) {
+		t.Fatalf("diacritic-free Vietnamese dictionaryTerms=%v", got)
+	}
+	if got := dictionaryTerms("TRÀ", dictionary); !reflect.DeepEqual(got, []string{"茶"}) {
+		t.Fatalf("uppercase Vietnamese dictionaryTerms=%v", got)
 	}
 	if got := dictionaryTerms("banh dua", dictionary); len(got) != 0 {
 		t.Fatalf("dictionaryTerms=%v", got)
@@ -70,17 +77,86 @@ func TestDictionaryAndSearchTerms(t *testing.T) {
 
 func TestSearchRowOrderAcrossAliases(t *testing.T) {
 	// Product "Pineapple Cake Box" has aliases "pineapple cake" and "bánh dứa".
-	// MIN(exact) must keep it in the exact tier despite the second joined alias.
+	// Higher Best Match score must sort first; equal scores tie-break by ID then VariantID.
+	directTerms := foldUniqueTerms("bánh dứa")
 	rows := []searchRow{
-		{ID: "p2", Name: "Pineapple Cake Box", VariantID: "v1", Exact: 0, Direct: 0},
-		{ID: "p1", Name: "Another Product", VariantID: "v2", Exact: 1, Direct: 0},
+		{ID: "p1", Name: "Another Product", VariantID: "v2", Category: "bánh dứa gift"},
+		{ID: "p2", Name: "Pineapple Cake Box", VariantID: "v1"},
 	}
+	rows[0].ExactMatch, rows[0].Score = scoreSearchRow(rows[0], nil, directTerms, nil)
+	rows[1].ExactMatch, rows[1].Score = scoreSearchRow(rows[1], []string{"pineapple cake", "bánh dứa"}, directTerms, nil)
 	sortSearchRows(rows)
-	if rows[0].ID != "p2" || rows[0].Exact != 0 {
+	if rows[0].ID != "p2" || !rows[0].ExactMatch || rows[0].Score <= rows[1].Score {
 		t.Fatalf("exact alias match not first: %+v", rows)
 	}
 	if rows[1].ID != "p1" {
 		t.Fatalf("row order=%+v", rows)
+	}
+}
+
+func TestFoldSearchText(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"bánh dứa", "banh dua"},
+		{"BÁNH DỨA", "banh dua"},
+		{"kẹo nougat", "keo nougat"},
+		{"Đà Nẵng", "da nang"},
+		{"trà", "tra"},
+		{"TRÀ", "tra"},
+		// NFD decomposed Vietnamese ("bánh dứa" with combining marks)
+		{"ba\u0301nh du\u031b\u0301a", "banh dua"},
+		// Non-Latin scripts (Han, Thai combining marks, Cyrillic + combining acute) and standalone combining marks stay intact
+		{"鳳梨酥", "鳳梨酥"},
+		{"พายสับปะรด", "พายสับปะรด"},
+		{"я\u0301", "я\u0301"},
+		{"\u0301", "\u0301"},
+	} {
+		if got := foldSearchText(tc.input); got != tc.want {
+			t.Fatalf("foldSearchText(%q)=%q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestBestMatchWeightedScoring(t *testing.T) {
+	direct := foldUniqueTerms("oolong")
+	exactNameFlag, exactName := scoreSearchRow(searchRow{Name: "Oolong"}, nil, direct, nil)
+	exactModelFlag, exactModel := scoreSearchRow(searchRow{Name: "Tea Tin", Model: "Oolong"}, nil, direct, nil)
+	exactAliasFlag, exactAlias := scoreSearchRow(searchRow{Name: "Tea Tin"}, []string{"Oolong"}, direct, nil)
+	exactBrandFlag, exactBrand := scoreSearchRow(searchRow{Brand: "Oolong", Name: "Tea Tin"}, nil, direct, nil)
+	_, prefixName := scoreSearchRow(searchRow{Name: "Oolong Reserve"}, nil, direct, nil)
+	_, exactVariant := scoreSearchRow(searchRow{Name: "Tea Tin", VariantName: "Oolong"}, nil, direct, nil)
+	_, subName := scoreSearchRow(searchRow{Name: "High Mountain Oolong Tea"}, nil, direct, nil)
+	_, exactCategory := scoreSearchRow(searchRow{Name: "Tea Tin", Category: "oolong"}, nil, direct, nil)
+	_, dictOnlyName := scoreSearchRow(searchRow{Name: "高山茶"}, nil, foldUniqueTerms("tea"), foldUniqueTerms("茶"))
+
+	if !exactNameFlag || !exactModelFlag || !exactAliasFlag || exactBrandFlag {
+		t.Fatalf("unexpected exact flags: name=%v model=%v alias=%v brand=%v", exactNameFlag, exactModelFlag, exactAliasFlag, exactBrandFlag)
+	}
+	if !(exactName > exactModel && exactModel > exactAlias && exactAlias > exactBrand && exactBrand > prefixName && prefixName > exactVariant && exactVariant > subName && subName > exactCategory && exactCategory > dictOnlyName && dictOnlyName > 0) {
+		t.Fatalf("unexpected weight hierarchy: name=%d model=%d alias=%d brand=%d prefixName=%d variant=%d subName=%d category=%d dictOnly=%d",
+			exactName, exactModel, exactAlias, exactBrand, prefixName, exactVariant, subName, exactCategory, dictOnlyName)
+	}
+
+	// Cross-field competition: an exact name match must rank ahead of a broad multi-field prefix match even if the broad sum is higher.
+	broadExact, broadScore := scoreSearchRow(searchRow{Brand: "Oolong Reserve", Name: "Oolong Reserve"}, nil, direct, nil)
+	if broadExact || broadScore <= exactName {
+		t.Fatalf("expected broad multi-field prefix to be non-exact with higher raw sum, got exact=%v score=%d (exactName=%d)", broadExact, broadScore, exactName)
+	}
+	competing := []searchRow{
+		{ID: "p-broad", Brand: "Oolong Reserve", Name: "Oolong Reserve", VariantID: "v1", ExactMatch: broadExact, Score: broadScore},
+		{ID: "p-exact", Name: "Oolong", VariantID: "v1", ExactMatch: exactNameFlag, Score: exactName},
+	}
+	sortSearchRows(competing)
+	if competing[0].ID != "p-exact" {
+		t.Fatalf("exact match must outrank multi-field broad match: %+v", competing)
+	}
+
+	// Multiple matching aliases on one product must not stack to beat a single exact alias.
+	_, multiAliasSub := scoreSearchRow(searchRow{Name: "Gift Box"}, []string{"taiwan oolong", "alishan oolong", "high oolong"}, direct, nil)
+	if multiAliasSub >= exactAlias {
+		t.Fatalf("multiple substring aliases (%d) must not outrank exact alias (%d)", multiAliasSub, exactAlias)
 	}
 }
 
@@ -158,30 +234,18 @@ func TestS2TWConverter(t *testing.T) {
 
 func TestBuildSearchQuerySQL(t *testing.T) {
 	db := bun.NewDB(nil, sqlitedialect.New())
-	sqlStr := buildSearchQuery(db, "红烧牛肉泡面", "紅燒牛肉泡麵", nil).String()
-	fromIdx := strings.Index(sqlStr, "FROM ")
-	whereIdx := strings.Index(sqlStr, "WHERE ")
-	if fromIdx < 0 || whereIdx < 0 {
-		t.Fatalf("unexpected SQL shape: %s", sqlStr)
-	}
-	selectCols := sqlStr[:fromIdx]
-	whereClause := sqlStr[whereIdx:]
-	for _, needle := range []string{"红烧牛肉泡面", "紅燒牛肉泡麵"} {
-		if !strings.Contains(selectCols, needle) {
-			t.Fatalf("select ranking expressions missing %q: %s", needle, selectCols)
-		}
-		if !strings.Contains(whereClause, needle) {
-			t.Fatalf("WHERE clause missing %q: %s", needle, whereClause)
-		}
-	}
-	if !strings.Contains(selectCols, "AS exact") || !strings.Contains(selectCols, "AS direct") {
-		t.Fatalf("expected exact and direct ranking columns: %s", selectCols)
-	}
+	sqlStr := buildSearchQuery(db, "banh dua", "banh dua", nil).String()
 	if strings.Contains(sqlStr, "platform_operated") {
 		t.Fatalf("search query must not filter platform_operated: %s", sqlStr)
 	}
 	if !strings.Contains(sqlStr, "o.hidden=0") {
 		t.Fatalf("search query must exclude hidden offers: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "p.category") {
+		t.Fatalf("search query must select p.category for Best Match scoring: %s", sqlStr)
+	}
+	if !strings.Contains(sqlStr, "WHERE ") || !strings.Contains(sqlStr, " GLOB ") {
+		t.Fatalf("search query must push candidate filtering into SQL WHERE GLOB: %s", sqlStr)
 	}
 }
 
@@ -344,66 +408,28 @@ func TestSearchProductsAPI(t *testing.T) {
 
 	svc := newSearchService(nil)
 	svc.searchFn = func(_ *http.Request, q, normalized string, dictTerms []string) ([]api.Product, map[string]string, error) {
-		searchTerms := buildSearchTerms(q, normalized, dictTerms)
-		qCandidates := []string{q}
-		if normalized != "" && normalized != q {
-			qCandidates = append(qCandidates, normalized)
-		}
+		directTerms := foldUniqueTerms(q, normalized)
+		foldedDict := foldUniqueTerms(dictTerms...)
 
 		var rows []searchRow
 		byID := make(map[string]fixtureProduct, len(fixture))
 		for _, p := range fixture {
 			byID[p.id] = p
-			fields := append([]string{p.brand, p.name, p.category, p.variant}, p.aliases...)
-			matched := false
-			for _, term := range searchTerms {
-				lowTerm := strings.ToLower(term)
-				for _, field := range fields {
-					if strings.Contains(strings.ToLower(field), lowTerm) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-
-			exact, direct := 1, 1
-			for _, cand := range qCandidates {
-				if strings.EqualFold(p.name, cand) {
-					exact = 0
-				}
-				for _, a := range p.aliases {
-					if strings.EqualFold(a, cand) {
-						exact = 0
-					}
-				}
-				lowCand := strings.ToLower(cand)
-				for _, field := range []string{p.brand, p.name, p.variant} {
-					if strings.Contains(strings.ToLower(field), lowCand) {
-						direct = 0
-					}
-				}
-				for _, a := range p.aliases {
-					if strings.Contains(strings.ToLower(a), lowCand) {
-						direct = 0
-					}
-				}
-			}
-
-			rows = append(rows, searchRow{
+			row := searchRow{
 				ID:          p.id,
 				Brand:       p.brand,
 				Name:        p.name,
+				Category:    p.category,
 				VariantID:   p.id + "-v1",
 				VariantName: p.variant,
-				Exact:       exact,
-				Direct:      direct,
-			})
+			}
+			exact, score := scoreSearchRow(row, p.aliases, directTerms, foldedDict)
+			if score == 0 {
+				continue
+			}
+			row.ExactMatch = exact
+			row.Score = score
+			rows = append(rows, row)
 		}
 
 		sortSearchRows(rows)
@@ -489,5 +515,214 @@ func TestSearchProductsAPI(t *testing.T) {
 	}
 	if len(enPineapple.Results) != 2 || enPineapple.Results[0].Id != "p1" {
 		t.Fatalf("expected p1 ranked first for pineapple cake, got %+v", enPineapple.Results)
+	}
+}
+
+func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
+	sqlDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer sqlDB.Close()
+	sqlDB.SetMaxOpenConns(1)
+
+	if _, err := sqlDB.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		t.Fatalf("enable foreign_keys: %v", err)
+	}
+	for _, rel := range []string{
+		filepath.Join("migrations", "0001_product_index.sql"),
+		filepath.Join("migrations", "0002_fx_rates.sql"),
+		filepath.Join("migrations", "0003_brand_direct_shops.sql"),
+		filepath.Join("migrations", "0004_curated_brand_offers.sql"),
+	} {
+		rawSQL, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if _, err := sqlDB.Exec(string(rawSQL)); err != nil {
+			t.Fatalf("exec %s: %v", rel, err)
+		}
+	}
+
+	// Add controlled ranking products to verify weighted Best Match ordering across fields.
+	if _, err := sqlDB.Exec(`
+		INSERT INTO products (id, brand, name, model, category) VALUES
+			('rank-cat',   'Generic Co', 'Gift Assortment', '',      'nougat'),
+			('rank-brand', 'Nougat Co',  'Classic Box',     '',      'food'),
+			('rank-name',  'Other Co',   'Nougat',          '',      'food');
+		INSERT INTO variants (id, product_id, name) VALUES
+			('rank-cat-v1',   'rank-cat',   'Standard'),
+			('rank-brand-v1', 'rank-brand', 'Standard'),
+			('rank-name-v1',  'rank-name',  'Standard');
+		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+			('rank-cat-o1',   'rank-cat-v1',   'sugar-official', 'https://example.com/cat',   100, '2026-12-16', 0),
+			('rank-brand-o1', 'rank-brand-v1', 'sugar-official', 'https://example.com/brand', 100, '2026-12-16', 0),
+			('rank-name-o1',  'rank-name-v1',  'sugar-official', 'https://example.com/name',  100, '2026-12-16', 0);
+	`); err != nil {
+		t.Fatalf("seed ranking fixtures: %v", err)
+	}
+
+	svc := newSearchService(bun.NewDB(sqlDB, sqlitedialect.New()))
+	mux := http.NewServeMux()
+	handler := api.HandlerWithOptions(svc, api.StdHTTPServerOptions{BaseRouter: mux})
+
+	callAPI := func(q, locale string) api.SearchResponse {
+		req := httptest.NewRequest(http.MethodGet, "/api/search?q="+url.QueryEscape(q)+"&locale="+url.QueryEscape(locale)+"&market=VN", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/search q=%q status=%d body=%s", q, rec.Code, rec.Body.String())
+		}
+		var resp api.SearchResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response for q=%q: %v", q, err)
+		}
+		return resp
+	}
+
+	// 1. Vietnamese with diacritics, without diacritics, uppercase, and NFD decomposed must match identical products.
+	wantPineapple := []string{
+		"vigorkobo-apple-pineapple-cake",
+		"vigorkobo-tea-pineapple-cake",
+		"vigorkobo-tea-pineapple-cake",
+	}
+	for _, q := range []string{"bánh dứa", "banh dua", "BÁNH DỨA", "ba\u0301nh du\u031b\u0301a"} {
+		resp := callAPI(q, "vi")
+		var gotIDs []string
+		for _, r := range resp.Results {
+			gotIDs = append(gotIDs, r.Id)
+		}
+		if !reflect.DeepEqual(gotIDs, wantPineapple) {
+			t.Fatalf("Vietnamese query %q returned %v, want %v", q, gotIDs, wantPineapple)
+		}
+	}
+
+	// 2. Vietnamese "keo nougat" without diacritic matches "kẹo nougat" alias.
+	keo := callAPI("keo nougat", "vi")
+	if len(keo.Results) != 2 || keo.Results[0].Id != "sugar-r710-gift-set" || keo.Results[1].Id != "sugar-u705-gift-set" {
+		t.Fatalf("keo nougat results=%+v", keo.Results)
+	}
+
+	// 3. Vietnamese "tra" without diacritic triggers dictionary term "trà -> 茶" and matches 鳳梨茶酥禮盒.
+	tra := callAPI("tra", "vi")
+	if len(tra.Results) == 0 || tra.Results[0].Id != "vigorkobo-tea-pineapple-cake" {
+		t.Fatalf("tra results=%+v, want vigorkobo-tea-pineapple-cake", tra.Results)
+	}
+
+	// 4. Weighted Best Match ordering for "nougat":
+	// exact name (rank-name) > exact alias (sugar-r710/u705) > prefix brand (rank-brand) > exact category (rank-cat).
+	nougat := callAPI("nougat", "en")
+	var nougatIDs []string
+	for _, r := range nougat.Results {
+		nougatIDs = append(nougatIDs, r.Id)
+	}
+	wantNougat := []string{
+		"rank-name",
+		"sugar-r710-gift-set",
+		"sugar-u705-gift-set",
+		"rank-brand",
+		"rank-cat",
+	}
+	if !reflect.DeepEqual(nougatIDs, wantNougat) {
+		t.Fatalf("nougat Best Match order=%v, want %v", nougatIDs, wantNougat)
+	}
+
+	// 5. Exact model match "R710" returns sugar-r710-gift-set first.
+	r710 := callAPI("r710", "en")
+	if len(r710.Results) != 1 || r710.Results[0].Id != "sugar-r710-gift-set" {
+		t.Fatalf("r710 results=%+v", r710.Results)
+	}
+
+	// 6. NFD Vietnamese, non-ASCII case-insensitive letters ("İ", "K", "Ñ"/"ñ"), and literal GLOB metacharacters ("*", "?", "[") must match end-to-end.
+	if _, err := sqlDB.Exec(`
+		INSERT INTO products (id, brand, name, model, category) VALUES
+			('nfd-vi-prod', 'NFD Bakery', 'ba` + "\u0301" + `nh mi` + "\u0300" + `', '', 'food'),
+			('unicode-special-prod', 'EspaÑa Co', 'İstanbK PiÑa', '', 'food'),
+			('glob-meta-prod', 'Meta Co', 'Gift*Box?[1]', '', 'food'),
+			('long-repeat-prod', 'Repeat Co', '` + strings.Repeat("a", 500) + `', '', 'food');
+		INSERT INTO variants (id, product_id, name) VALUES
+			('nfd-vi-v1', 'nfd-vi-prod', 'Single'),
+			('unicode-special-v1', 'unicode-special-prod', 'Single'),
+			('glob-meta-v1', 'glob-meta-prod', 'Single'),
+			('long-repeat-v1', 'long-repeat-prod', 'Single');
+		INSERT INTO offers (id, variant_id, merchant_id, outbound_link, amount, checked_on, hidden) VALUES
+			('nfd-vi-o1', 'nfd-vi-v1', 'sugar-official', 'https://example.com/nfd', 100, '2026-12-16', 0),
+			('unicode-special-o1', 'unicode-special-v1', 'sugar-official', 'https://example.com/special', 100, '2026-12-16', 0),
+			('glob-meta-o1', 'glob-meta-v1', 'sugar-official', 'https://example.com/meta', 100, '2026-12-16', 0),
+			('long-repeat-o1', 'long-repeat-v1', 'sugar-official', 'https://example.com/repeat', 100, '2026-12-16', 0);
+	`); err != nil {
+		t.Fatalf("seed NFD, Unicode special, metacharacter, and long-repeat fixtures: %v", err)
+	}
+	for _, q := range []string{"banh mi", "bánh mì", "ba\u0301nh mi\u0300"} {
+		resp := callAPI(q, "vi")
+		if len(resp.Results) != 1 || resp.Results[0].Id != "nfd-vi-prod" {
+			t.Fatalf("NFD DB query %q returned %+v, want nfd-vi-prod", q, resp.Results)
+		}
+	}
+	for _, q := range []string{"İstanbK", "istanbk", "PiÑa", "piña", "PIÑA"} {
+		resp := callAPI(q, "en")
+		if len(resp.Results) != 1 || resp.Results[0].Id != "unicode-special-prod" {
+			t.Fatalf("special Unicode query %q returned %+v, want unicode-special-prod", q, resp.Results)
+		}
+	}
+	metaResp := callAPI("gift*box?[1]", "en")
+	if len(metaResp.Results) != 1 || metaResp.Results[0].Id != "glob-meta-prod" {
+		t.Fatalf("GLOB metacharacter query returned %+v, want glob-meta-prod", metaResp.Results)
+	}
+
+	// 7. Deterministic D1 GLOB byte-length (< 50-byte D1 limit) & no-unescaped-interior-wildcard checks.
+	const d1MaxLikePatternBytes = 50
+	if len(nfdCombiningGlob) > 40 || len(nfdCombiningGlob) >= d1MaxLikePatternBytes {
+		t.Fatalf("nfdCombiningGlob length=%d must be <= 40 and < D1 limit %d", len(nfdCombiningGlob), d1MaxLikePatternBytes)
+	}
+	for _, sample := range []string{"pineapple cake", "banh dua", "gift*box?[1]", strings.Repeat("a", 200), strings.Repeat("鳳", 200), strings.Repeat("a", 60) + "z"} {
+		pat := globPatternForFoldedTerm(foldSearchText(sample))
+		if len(pat) > 40 || len(pat) >= d1MaxLikePatternBytes {
+			t.Fatalf("GLOB pattern for %q is %d bytes (must be <= 40 and < D1 limit %d): %s", sample, len(pat), d1MaxLikePatternBytes, pat)
+		}
+		if !strings.HasPrefix(pat, "*") || !strings.HasSuffix(pat, "*") {
+			t.Fatalf("GLOB pattern must start and end with '*': %s", pat)
+		}
+		interior := strings.ReplaceAll(pat[1:len(pat)-1], "[*]", "")
+		if strings.Contains(interior, "*") {
+			t.Fatalf("GLOB pattern must not contain unescaped interior '*': %s", pat)
+		}
+	}
+	adv := callAPI(strings.Repeat("a", 60)+"z", "en")
+	if len(adv.Results) != 0 {
+		t.Fatalf("expected 0 results for adversarial query, got %+v", adv.Results)
+	}
+
+	// 8. SQLite-executed GLOB checks for representative NFC/Unicode/metacharacter runes + exhaustive Unicode table invariant.
+	for _, r := range []rune{'a', 'á', 'đ', 'İ', 'K', 'ſ', 'Ñ', 'ñ', '鳳', 'พ', '*', '?', '['} {
+		pat := globPatternForFoldedTerm(foldSearchText(string(r)))
+		var matched int
+		if err := sqlDB.QueryRow("SELECT ? GLOB ?", string(r), pat).Scan(&matched); err != nil || matched != 1 {
+			t.Fatalf("SQLite GLOB failed for rune %U (%q) with pattern %q: matched=%d err=%v", r, string(r), pat, matched, err)
+		}
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if !unicode.IsPrint(r) || r == '*' || r == '?' || r == '[' {
+			continue
+		}
+		folded := foldSearchText(string(r))
+		if folded == "" {
+			continue
+		}
+		pat := globPatternForFoldedTerm(folded)
+		if pat != "*?*" && !strings.ContainsRune(pat, r) {
+			t.Fatalf("globPatternForFoldedTerm(%q) = %q does not cover rune %U (%q)", folded, pat, r, string(r))
+		}
+	}
+
+	// 9. SQL pre-filter returns only the rare NFD row (0 NFC rows) for a zero-result query, and Go rejects it.
+	var zeroCandidates []searchRow
+	if err := buildSearchQuery(bun.NewDB(sqlDB, sqlitedialect.New()), "zzzz-no-match", "zzzz-no-match", nil).Scan(t.Context(), &zeroCandidates); err != nil {
+		t.Fatalf("zero-result SQL pre-filter failed: %v", err)
+	}
+	for _, c := range zeroCandidates {
+		if c.ID != "nfd-vi-prod" {
+			t.Fatalf("unexpected NFC candidate %q returned for non-matching query", c.ID)
+		}
 	}
 }
