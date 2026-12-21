@@ -671,13 +671,14 @@ func TestSearchSQLiteBestMatchAndVietnamese(t *testing.T) {
 	}
 
 	// 7. Deterministic D1 GLOB byte-length (< 50-byte D1 limit) & no-unescaped-interior-wildcard checks.
-	if len(nfdCombiningGlob) > maxGlobPatternBytes {
-		t.Fatalf("nfdCombiningGlob length=%d exceeds %d", len(nfdCombiningGlob), maxGlobPatternBytes)
+	const d1MaxLikePatternBytes = 50
+	if len(nfdCombiningGlob) > 40 || len(nfdCombiningGlob) >= d1MaxLikePatternBytes {
+		t.Fatalf("nfdCombiningGlob length=%d must be <= 40 and < D1 limit %d", len(nfdCombiningGlob), d1MaxLikePatternBytes)
 	}
 	for _, sample := range []string{"pineapple cake", "banh dua", "gift*box?[1]", strings.Repeat("a", 200), strings.Repeat("鳳", 200), strings.Repeat("a", 60) + "z"} {
 		pat := globPatternForFoldedTerm(foldSearchText(sample))
-		if len(pat) > maxGlobPatternBytes {
-			t.Fatalf("GLOB pattern for %q is %d bytes (> %d): %s", sample, len(pat), maxGlobPatternBytes, pat)
+		if len(pat) > 40 || len(pat) >= d1MaxLikePatternBytes {
+			t.Fatalf("GLOB pattern for %q is %d bytes (must be <= 40 and < D1 limit %d): %s", sample, len(pat), d1MaxLikePatternBytes, pat)
 		}
 		if !strings.HasPrefix(pat, "*") || !strings.HasSuffix(pat, "*") {
 			t.Fatalf("GLOB pattern must start and end with '*': %s", pat)
