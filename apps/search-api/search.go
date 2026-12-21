@@ -187,13 +187,14 @@ const maxGlobPatternBytes = 40
 // so rare NFD-stored DB values are forwarded to Go for exact folded matching.
 const nfdCombiningGlob = "*[\u0300-\u036f]*"
 
-// globPatternForFoldedTerm builds a compact, conservative SQLite GLOB
-// pre-filter pattern (<= maxGlobPatternBytes UTF-8 bytes, ONLY leading and
-// trailing '*' wildcards to prevent exponential GLOB backtracking). Letters
-// that participate in Vietnamese diacritic or non-ASCII Unicode case folding
-// use '?' (matching any single UTF-8 character in 1 byte), while plain ASCII
-// consonants use [xX]. Callers always verify the full folded match in Go via
-// scoreSearchRow.
+// globPatternForFoldedTerm builds a compact SQLite GLOB pre-filter pattern
+// (<= maxGlobPatternBytes UTF-8 bytes, with only leading/trailing unescaped '*'
+// wildcards; literal '*', '?', and '[' are escaped in character classes).
+// Combined with nfdCombiningGlob in buildSearchQuery, the full SQL pre-filter
+// is a conservative superset of foldSearchText for both NFC and NFD DB values.
+// Letters that participate in Vietnamese diacritic or non-ASCII Unicode case
+// folding use '?' (1 byte), while plain ASCII consonants use [xX]. Callers
+// always verify the full folded match in Go via scoreSearchRow.
 func globPatternForFoldedTerm(folded string) string {
 	var b strings.Builder
 	b.Grow(maxGlobPatternBytes)
