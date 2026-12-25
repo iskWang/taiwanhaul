@@ -93,8 +93,8 @@ export async function handleContact(request: Request, env: Env, { fetchImpl = fe
       remoteIp: request.headers.get('CF-Connecting-IP') || undefined,
       fetchImpl,
     });
-  } catch (err) {
-    console.error('contact: turnstile siteverify request failed', err);
+  } catch {
+    console.error('contact: turnstile siteverify request failed');
     return json(500, { ok: false, error: 'server' });
   }
   if (!verified) return json(403, { ok: false, error: 'captcha' });

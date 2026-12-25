@@ -24,7 +24,7 @@ This applies to every artifact: docs, README, ADRs, research notes, code and com
 
 - **Privacy:** `track()` events carry coarse properties only (lengths, counts, codes), never raw search text or contact-form content.
 - **Shared validation:** the Worker imports `validateContact` from `apps/web/src/Lib/contact.ts`; client and server must keep one copy.
-- **Product data** is hand-curated. Shopee, momo, PChome, Yahoo and Coupang terms prohibit automated collection. Prices may be shown but are never attributed to a Platform.
+- **Product data:** Products, Variants, and allowlisted brand-shop Offers are curated via Admin SQL migrations; the daily Collector refreshes Prices and availability for those allowlisted Offers via plain fetch only ([ADR 0005](docs/adr/0005-automated-refresh-for-curated-brand-offers.md)). Shopee, momo, PChome, Yahoo and Coupang terms prohibit automated collection and are never collected. Prices may be shown but are never attributed to a Platform.
 - **One owner per cloud resource:** Wrangler owns the Worker; Terraform state (`*.tfstate`) is never committed.
 
 ## Release flow
