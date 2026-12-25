@@ -12,6 +12,7 @@
 - `adr/0005-automated-refresh-for-curated-brand-offers.md` — accepted daily Price/availability refresh for pre-curated allowlisted brand-shop Offers without Browser Run or daily human approval.
 - `research/external-search-links.md` — 2026-10-28 platform-link findings; read when evaluating external search links.
 - `research/privacy-notice.md` — 2026-10-28 privacy research and draft notice; read for privacy planning, not as current policy.
+- `research/grafana-cloud-observability-spike.md` — 2026-12-25 spike findings and phased implementation plan for Grafana Cloud OTLP observability (#71); not approved for deployment yet.
 
 ## Planka auto-takeover
 
