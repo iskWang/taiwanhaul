@@ -1,7 +1,7 @@
 # Grafana Cloud Observability Spike & Implementation Plan (#71)
 
 - **Date:** 2026-12-25
-- **Status:** Spike complete; implementation not approved or started (tracks GitHub Issue #71).
+- **Status:** Spike complete; Phases 1–2 implemented on `staging` (#93, #94) and verified live on `taiwanhaul-staging`; Phase 3 (dashboard + prod cold-start baseline) pending after `staging → main` promotion (tracks GitHub Issue #71).
 - **Goal:** Keep Cloudflare Workers as the deployment/runtime platform while viewing latency, error rate, and logs in Grafana Cloud (Free Tier) without running Prometheus pull infrastructure.
 - **Hard constraints:** Never export raw `/api/search?q=` Query text, `searchTerms`, request URL query strings, or visitor PII; update `/privacy` across all 7 Locales before enabling production export.
 
@@ -17,7 +17,7 @@
 ### 2. Privacy & Exported Fields Audit (`/api/search?q=...` & PII)
 
 - **Worker application logs (`apps/web/worker/router.ts`):** `GET /api/search` emits one allowlisted structured JSON `console.log` entry (`event: "api_search"`) containing only coarse fields: `status`, `queryLength`, allowlisted `locale`/`market` (or `"invalid"`), `resultCount`, `fxApplied`, `coldStart`, `searchMs`, `fxMs`, `totalMs`, and fixed `errorCode` — never raw Query text, `searchTerms`, request URLs, or PII. (Non-`GET` requests return `405` before logging.)
-- **Current Wrangler config (`apps/web/wrangler.json`):** Sets `observability.enabled: true` and `observability.logs.invocation_logs: false`, but does **not** set `observability.redact_query_string: true`.
+- **Wrangler config (`apps/web/wrangler.json`):** Originally set `observability.enabled: true` and `observability.logs.invocation_logs: false` without `observability.redact_query_string: true`. Phases 1–2 (#93, #94) added `redact_query_string: true`, `logs.enabled: true`, `logs.persist: true`, `traces.enabled: false`, and separate `grafana-logs-staging` / `grafana-logs-prod` destinations.
 - **Query-string redaction:** Per [Workers Logs docs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), `observability.redact_query_string: true` strips query strings from request URLs in **both logs and traces** (defaults to `false`). Default redaction only masks auth/token/secret-named parameters, **not** `q`, so `redact_query_string: true` is mandatory.
 - **Recommended minimal surface:** Start with **Logs-only export** (`logs.enabled: true`, `logs.invocation_logs: false`, `traces.enabled: false`, `observability.redact_query_string: true`), scoped to `env.staging` first. Verify with a canary request (`/api/search?q=canary-privacy-check&locale=en&market=SG`) by inspecting the raw Loki payload to prove zero leakage of `canary-privacy-check`, query parameters, IP addresses, or visitor PII.
 
