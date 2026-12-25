@@ -13,7 +13,16 @@
   },
   "observability": {
     "enabled": true,
-    "logs": { "invocation_logs": false }
+    "redact_query_string": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "persist": true,
+      "destinations": ["grafana-logs-prod"]
+    },
+    "traces": {
+      "enabled": false
+    }
   },
   "vars": {
     "CONTACT_FROM": "contact@taiwanhaul.com"
