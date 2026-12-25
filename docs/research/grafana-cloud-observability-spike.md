@@ -16,7 +16,7 @@
 
 ### 2. Privacy & Exported Fields Audit (`/api/search?q=...` & PII)
 
-- **Worker application logs (`apps/web/worker/router.ts`):** `/api/search` emits one allowlisted structured JSON `console.log` entry (`event: "api_search"`) containing only coarse fields: `status`, `queryLength`, allowlisted `locale`/`market` (or `"invalid"`), `resultCount`, `fxApplied`, `coldStart`, `searchMs`, `fxMs`, `totalMs`, and fixed `errorCode` — never raw Query text, `searchTerms`, request URLs, or PII.
+- **Worker application logs (`apps/web/worker/router.ts`):** `GET /api/search` emits one allowlisted structured JSON `console.log` entry (`event: "api_search"`) containing only coarse fields: `status`, `queryLength`, allowlisted `locale`/`market` (or `"invalid"`), `resultCount`, `fxApplied`, `coldStart`, `searchMs`, `fxMs`, `totalMs`, and fixed `errorCode` — never raw Query text, `searchTerms`, request URLs, or PII. (Non-`GET` requests return `405` before logging.)
 - **Current Wrangler config (`apps/web/wrangler.json`):** Sets `observability.enabled: true` and `observability.logs.invocation_logs: false`, but does **not** set `observability.redact_query_string: true`.
 - **Query-string redaction:** Per [Workers Logs docs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), `observability.redact_query_string: true` strips query strings from request URLs in **both logs and traces** (defaults to `false`). Default redaction only masks auth/token/secret-named parameters, **not** `q`, so `redact_query_string: true` is mandatory.
 - **Recommended minimal surface:** Start with **Logs-only export** (`logs.enabled: true`, `logs.invocation_logs: false`, `traces.enabled: false`, `observability.redact_query_string: true`), scoped to `env.staging` first. Verify with a canary request (`/api/search?q=canary-privacy-check&locale=en&market=SG`) by inspecting the raw Loki payload to prove zero leakage of `canary-privacy-check`, query parameters, IP addresses, or visitor PII.
@@ -35,13 +35,13 @@
 
 ### Phase 1 — Staging-Only Config & Canary Privacy Audit
 1. Branch from `origin/staging`.
-2. In `apps/web/wrangler.json`, add `"redact_query_string": true` under `observability`, and add staging-only `env.staging.observability.logs` (`enabled: true`, `invocation_logs: false`, `destinations: ["grafana-logs-staging"]`, and choose `persist: false` or `true`). Keep production unchanged.
+2. In `apps/web/wrangler.json`, add staging-only `env.staging.observability` (`enabled: true`, `redact_query_string: true`, `logs: { enabled: true, invocation_logs: false, destinations: ["grafana-logs-staging"], persist: false | true }`). Leave root `observability` (production) unchanged in Phase 1.
 3. Run tests/typecheck/build, obtain independent review PASS, and open an issue PR to `staging`.
 4. After deploy to `taiwanhaul-staging`, send canary requests (`GET /api/search?q=canary-privacy-check&locale=en&market=SG` and a validation-only `POST /api/contact`). Inspect the received payload in Grafana Cloud Loki to confirm zero raw Query text, query strings, or PII.
 
 ### Phase 2 — `/privacy` Update & Production Opt-In
 1. Update `apps/web/privacy.html` across all 7 Locales to reflect current Cloudflare log retention (7 days on Free) and Grafana Cloud OTLP log export.
-2. Create `grafana-logs-prod` in Cloudflare Dashboard and wire production `observability.logs.destinations` in `apps/web/wrangler.json`.
+2. Create `grafana-logs-prod` in Cloudflare Dashboard and update root `observability` in `apps/web/wrangler.json` to set `"redact_query_string": true` and wire production `observability.logs.destinations` (`["grafana-logs-prod"]`).
 3. Pass independent review, verify on staging, and promote via `staging → main` release PR.
 
 ### Phase 3 — Minimal Dashboard & Cold-Start Baseline
